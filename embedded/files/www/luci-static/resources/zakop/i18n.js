@@ -7,6 +7,8 @@ var ru = {
 	'Skipped connectivity check. Use a public HTTP or HTTPS address.': 'Проверка connectivity пропущена. Укажите публичный HTTP- или HTTPS-адрес.',
 	'Balancer': 'Балансировщик',
 	'Fallback': 'Резерв',
+	'Block if all servers fail': 'Блокировать при отказе всех серверов',
+	'Numeric placeholder — subscription supplied no matching balancer or server': 'Числовая заглушка. Подписка не вернула для неё ни сервер, ни балансировщик.',
 	'Download via %s': 'Загрузка через %s',
 	'Servers: %d': 'Серверов: %d',
 	'Missing server address': 'Адрес сервера не указан',

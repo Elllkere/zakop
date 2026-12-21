@@ -760,11 +760,15 @@ func subscriptionNodes(cfg config.Config, sub config.Subscription) ([]importer.N
 	if len(placeholders) > 0 {
 		data, e := fetchSubscription(cfg, sub, "Happ/2.0")
 		var groups []importer.Node
+		var extra []importer.Node
+		confirmed := map[string]bool{}
 		if e == nil {
-			extra, _, _ := xray.ParseSubscription(string(data))
+			extra, _, e = xray.ParseSubscription(string(data))
 			for _, n := range extra {
 				if n.Outbound.Type == "balancer" {
 					groups = append(groups, n)
+				} else if importer.NumericServer(n.Outbound.Server) {
+					confirmed[n.Outbound.Label] = true
 				}
 			}
 		}
@@ -774,7 +778,9 @@ func subscriptionNodes(cfg config.Config, sub config.Subscription) ([]importer.N
 				existing[o.Label] = true
 			}
 		}
-		if len(groups) == 0 {
+		if e != nil {
+			warning = strings.TrimSpace(warning + " Happ/2.0: could not fetch or parse the subscription")
+		} else if len(groups) == 0 {
 			warning = strings.TrimSpace(warning + " Happ/2.0: no balancer JSON, numeric placeholders blocked")
 		}
 		for _, i := range placeholders {
@@ -785,10 +791,13 @@ func subscriptionNodes(cfg config.Config, sub config.Subscription) ([]importer.N
 					break
 				}
 			}
-			if index < 0 && len(placeholders) == 1 && len(groups) == 1 {
+			if index < 0 && len(placeholders) == 1 && len(groups) == 1 && !confirmed[nodes[i].Outbound.Label] {
 				index = 0
 			}
 			if index < 0 {
+				if e == nil {
+					nodes[i].Outbound.Subscription = sub.Name
+				}
 				if existing[nodes[i].Outbound.Label] {
 					return nil, "", fmt.Errorf("Happ/2.0 did not return the existing balancer, keeping previous subscription")
 				}

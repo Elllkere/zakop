@@ -122,9 +122,8 @@ func (b balancerSpec) validate(burst *burstConfig) error {
 		if !strings.EqualFold(b.Strategy.Type, "leastLoad") && compact(s) != "{}" {
 			return fmt.Errorf("strategy settings require leastLoad")
 		}
-		if s.Tolerance < 0 || s.Tolerance > 1 || s.Expected < 0 {
-			return fmt.Errorf("invalid leastLoad tolerance or expected")
-		}
+		// Pass the original values through. Xray clamps tolerance to [0,1]
+		// and negative expected to zero when building leastLoad.
 		for _, v := range append(s.Baselines, s.MaxRTT) {
 			if v != "" {
 				if _, err := time.ParseDuration(v); err != nil {
@@ -253,7 +252,7 @@ func (r *Router) addGroup(o config.Outbound, tag string) error {
 	var fallback string
 	seen := map[string]bool{}
 	for i, raw := range g.Outbounds {
-		var id struct{ Tag string }
+		var id struct{ Tag, Protocol string }
 		if json.Unmarshal(raw, &id) != nil || id.Tag == "" || seen[id.Tag] {
 			return fmt.Errorf("missing or duplicate member tag #%d", i+1)
 		}
@@ -262,14 +261,26 @@ func (r *Router) addGroup(o config.Outbound, tag string) error {
 		if !selectedMember && id.Tag != b.Fallback {
 			continue
 		}
-		profile, err := nativeProfile(raw)
-		if err != nil {
-			return fmt.Errorf("server #%d: %w", i+1, err)
+		// A blackhole fallback means fail closed, never a proxy candidate
+		// or a probe target. All generated configurations own "blocked".
+		if id.Tag == b.Fallback && strings.EqualFold(id.Protocol, "blackhole") && !selectedMember {
+			var block struct {
+				Tag, Protocol string
+				Settings      struct{ Response struct{ Type string } }
+			}
+			if err := decodeJSON(string(raw), &block); err != nil {
+				return fmt.Errorf("blackhole fallback: %w", err)
+			}
+			if typ := block.Settings.Response.Type; typ != "" && typ != "none" {
+				return fmt.Errorf("unsupported blackhole fallback response")
+			}
+			fallback = "blocked"
+			continue
 		}
 		name := fmt.Sprintf("%s%d@%d@%s", memberPrefix, len(r.Outbounds), i, id.Tag)
-		out, err := Outbound(importer.StoredProfile(profile), name)
+		_, out, err := buildNative(raw, name)
 		if err != nil {
-			return err
+			return fmt.Errorf("server #%d: %w", i+1, err)
 		}
 		outputs = append(outputs, out)
 		members = append(members, name)

@@ -109,6 +109,11 @@ func TestUnsupportedSubscriptions(t *testing.T) {
 }
 
 func TestCoreLeastLoad(t *testing.T) {
+	t.Run("proxyFallback", func(t *testing.T) { checkLeastLoad(t, false) })
+	t.Run("blockedFallback", func(t *testing.T) { checkLeastLoad(t, true) })
+}
+
+func checkLeastLoad(t *testing.T, block bool) {
 	bin := os.Getenv("XRAY_ZAKOP_BIN")
 	if bin == "" {
 		t.Skip("set XRAY_ZAKOP_BIN")
@@ -117,6 +122,14 @@ func TestCoreLeastLoad(t *testing.T) {
 	cfg.Main.RoutingMode = "global"
 	cfg.Main.FakeIPEnabled = false
 	cfg.Outbounds = []config.Outbound{testGroup(t)}
+	if block {
+		var group groupProfile
+		if err := json.Unmarshal([]byte(cfg.Outbounds[0].XrayProfile), &group); err != nil {
+			t.Fatal(err)
+		}
+		group.Outbounds[1] = json.RawMessage(`{"protocol":"blackhole","tag":"backup"}`)
+		cfg.Outbounds[0].XrayProfile = compact(group)
+	}
 	path := filepath.Join(t.TempDir(), "routing.lua")
 	doc, script, err := BuildRouter(cfg, nil, path)
 	if err != nil {
@@ -131,9 +144,15 @@ func TestCoreLeastLoad(t *testing.T) {
 	doc.Burst.Ping.Timeout = "10s"
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
+	checking := make(chan struct{})
+	started := sync.OnceFunc(func() { close(checking) })
 	for i, name := range []string{"primary", "backup"} {
+		if block && i == 1 {
+			break
+		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/health" {
+				started()
 				<-gate
 				w.WriteHeader(204)
 				return
@@ -147,7 +166,21 @@ func TestCoreLeastLoad(t *testing.T) {
 	ln.Close()
 	startTestCore(t, bin, doc)
 	client := http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-	for _, want := range []string{"backup", "primary"} {
+	wants := []string{"backup", "primary"}
+	if block {
+		select {
+		case <-checking:
+		case <-time.After(4 * time.Second):
+			t.Fatal("no health probe")
+		}
+		if resp, err := client.Get("http://" + ln.Addr().String() + "/"); err == nil {
+			resp.Body.Close()
+			t.Fatal("request succeeded before the proxy was healthy")
+		}
+		release()
+		wants = wants[1:]
+	}
+	for _, want := range wants {
 		deadline := time.Now().Add(4 * time.Second)
 		var got string
 		for time.Now().Before(deadline) {
@@ -401,4 +434,92 @@ func TestCoreConnectivityGuard(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	t.Fatalf("no blocked direct probe in log: %s", content)
+}
+
+func TestNativeBlockedFallback(t *testing.T) {
+	o := testGroup(t)
+	var group groupProfile
+	if err := json.Unmarshal([]byte(o.XrayProfile), &group); err != nil {
+		t.Fatal(err)
+	}
+	group.Outbounds[1] = json.RawMessage(`{"protocol":"blackhole","tag":"backup","settings":{"response":{"type":"none"}}}`)
+	group.Balancer = json.RawMessage(strings.Replace(string(group.Balancer), `"expected":1`, `"tolerance":2.5,"expected":-1`, 1))
+	o.XrayProfile = compact(group)
+	data, err := HTTPClients([]config.Outbound{o}, []int{12440})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc Router
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	b := doc.Routing["balancers"].([]any)[0].(object)
+	if b["fallbackTag"] != "blocked" || doc.Outbounds[0]["protocol"] != "blackhole" || len(doc.Outbounds) != 2 || len(doc.Burst.Subjects) != 1 || len(b["selector"].([]any)) != 1 {
+		t.Fatal("blackhole must be the fallback only")
+	}
+	if !strings.Contains(string(data), `"tolerance":2.5`) || !strings.Contains(string(data), `"expected":-1`) {
+		t.Fatal("normalization belongs to Xray")
+	}
+	if bin := os.Getenv("XRAY_ZAKOP_BIN"); bin != "" {
+		cmd := exec.Command(bin, "run", "-test", "-config", "stdin:")
+		cmd.Stdin = strings.NewReader(string(data))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	for _, bad := range []string{
+		`{"protocol":"freedom","tag":"backup"}`,
+		`{"protocol":"blackhole","tag":"backup","settings":{"response":{"type":"http"}}}`,
+		`{"protocol":"blackhole","tag":"backup","unknown":true}`,
+	} {
+		group.Outbounds[1] = json.RawMessage(bad)
+		o.XrayProfile = compact(group)
+		if ValidateProfile(o) == nil {
+			t.Fatal("accepted unsafe or lossy fallback")
+		}
+	}
+}
+
+func TestNativeGRPCSocketOptions(t *testing.T) {
+	raw := `{"protocol":"vless","tag":"grpc","settings":{"address":"example.test","port":443,"id":"` + uuid + `"},"streamSettings":{"network":"grpc","grpcSettings":{"mode":false,"serviceName":"svc"},"sockopt":{"tcpFastOpen":true,"tcpNoDelay":true,"tcpKeepAliveIdle":45,"tcpKeepAliveInterval":12}}}`
+	for _, mode := range []string{"true", "false"} {
+		nodes, _, err := ParseSubscription(strings.Replace(raw, `"mode":false`, `"mode":`+mode, 1))
+		if err != nil || len(nodes) != 1 || nodes[0].Outbound.Type != "xray" {
+			t.Fatal("native settings must be editable", err)
+		}
+		data, err := HTTPClients([]config.Outbound{nodes[0].Outbound}, []int{12345})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{`"multiMode":` + mode, `"tcpKeepAliveIdle":45`, `"tcpKeepAliveInterval":12`, `"tcpFastOpen":true`} {
+			if !strings.Contains(string(data), field) {
+				t.Fatal("lost", field)
+			}
+		}
+	}
+	for _, item := range []string{`"dialerProxy":"direct"`, `"mark":3`, `"interface":"lo"`, `"tcpNoDelay":false`, `"unknown":true`} {
+		_, _, err := buildNative(json.RawMessage(strings.Replace(raw, `"tcpNoDelay":true`, item, 1)), "check")
+		if err == nil || !strings.Contains(err.Error(), "sockopt") {
+			t.Fatalf("expected sockopt diagnostic, got %v", err)
+		}
+	}
+	_, _, err := buildNative(json.RawMessage(strings.Replace(raw, `"mode":false`, `"mode":false,"multiMode":true`, 1)), "check")
+	if err == nil {
+		t.Fatal("accepted conflicting modes")
+	}
+}
+
+func TestLegacyXHTTPPosts(t *testing.T) {
+	extra := `{"scMaxConcurrentPosts":4,"xmux":{"maxConcurrency":3},"scMaxBufferedPosts":8}`
+	nodes, warning, err := ParseSubscription(vless + "type=xhttp&extra=" + url.QueryEscape(extra))
+	if err != nil || len(nodes) != 1 || !strings.Contains(warning, "scMaxConcurrentPosts") || !strings.Contains(nodes[0].Ignored, "scMaxConcurrentPosts") || !strings.Contains(nodes[0].Outbound.Xray.Extra, "scMaxConcurrentPosts") {
+		t.Fatal("legacy value must stay editable and reported", err)
+	}
+	data, err := HTTPClients([]config.Outbound{nodes[0].Outbound}, []int{12345})
+	if err != nil || strings.Contains(string(data), "scMaxConcurrentPosts") || !strings.Contains(string(data), `"maxConcurrency":3`) || !strings.Contains(string(data), `"scMaxBufferedPosts":8`) {
+		t.Fatal("legacy option changed XMUX or buffering", err)
+	}
+	if _, err := ParseNode(vless + "type=xhttp&extra=" + url.QueryEscape(`{"scMaxConcurrentPosts":{"unexpected":1}}`)); err == nil {
+		t.Fatal("invalid option ignored")
+	}
 }

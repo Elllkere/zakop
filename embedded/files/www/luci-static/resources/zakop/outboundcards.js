@@ -59,13 +59,18 @@ var cardStyle = `
 @media (prefers-reduced-motion:reduce) { .zakop-outbound-cards .zakop-outbound-card { transition:none; } }
 `;
 
+function blockedFallback(profile, item) {
+	return profile.balancer && item && item.tag === profile.balancer.fallbackTag &&
+		String(item.protocol).toLowerCase() == 'blackhole';
+}
+
 function servers(profile) {
 	var b = profile.balancer;
 	var list = b ? profile.outbounds : [ profile ];
 	var prefixes = b && typeof b.selector == 'string' ? b.selector.split(',') : b && b.selector;
 	if (!Array.isArray(list)) return [];
 	return list.filter(function(item) {
-		return item && (!b || b.fallbackTag === item.tag || (Array.isArray(prefixes) &&
+		return item && !blockedFallback(profile, item) && (!b || b.fallbackTag === item.tag || (Array.isArray(prefixes) &&
 			prefixes.some(function(prefix) { return String(item.tag).startsWith(prefix); })));
 	}).map(function(item) {
 		var settings = item.settings || {};
@@ -124,13 +129,21 @@ function render(section, state) {
 		var sid = card.getAttribute('data-sid');
 		var type = uci.get('zakop', sid, 'type');
 		if (server && (type == 'balancer' || type == 'xray')) {
-			var addresses = [];
-			try { addresses = servers(JSON.parse(uci.get('zakop', sid, 'xray_profile'))); } catch (e) {}
+			var addresses = [], block = false;
+			try {
+				var profile = JSON.parse(uci.get('zakop', sid, 'xray_profile'));
+				addresses = servers(profile);
+				block = Array.isArray(profile.outbounds) && profile.outbounds.some(function(item) {
+					return blockedFallback(profile, item);
+				});
+			} catch (e) {}
 			server.textContent = '';
 			if (type == 'balancer') {
 				server.style.whiteSpace = 'normal';
+				var summary = _('Servers: %d').format(addresses.length);
+				if (block) summary += ' · ' + _('Block if all servers fail');
 				server.appendChild(E('details', {}, [
-					E('summary', { 'style': 'cursor:pointer' }, [ _('Servers: %d').format(addresses.length) ]),
+					E('summary', { 'style': 'cursor:pointer' }, [ summary ]),
 					E('div', { 'style': 'max-height:14em;overflow:auto;overflow-wrap:anywhere' },
 						addresses.map(function(addr) { return E('div', {}, [ addr ]); }))
 				]));

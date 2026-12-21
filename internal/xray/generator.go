@@ -53,16 +53,16 @@ func Outbound(p importer.Profile, tag string) (object, error) {
 // Normalize the imported profile alongside the configuration we validate.
 func buildOutbound(p *importer.Profile, tag string) (object, error) {
 	if p.Outbound.Type == "xray" {
-		o, err := nativeProfile(json.RawMessage(p.Outbound.XrayProfile))
-		if err != nil {
-			return nil, err
-		}
-		*p = importer.StoredProfile(o)
+		_, out, err := buildNative(json.RawMessage(p.Outbound.XrayProfile), tag)
+		return out, err
 	}
 	if p.Outbound.ImportError != "" {
 		return nil, fmt.Errorf("%s", p.Outbound.ImportError)
 	}
 	if importer.NumericServer(p.Outbound.Server) {
+		if p.Outbound.Subscription != "" {
+			return nil, fmt.Errorf("Numeric placeholder — subscription supplied no matching balancer or server")
+		}
 		return nil, fmt.Errorf("Numeric address placeholder — refresh the subscription for the balancer JSON")
 	}
 	quic, err := normalizeHysteriaMask(p)
@@ -117,7 +117,7 @@ func buildOutbound(p *importer.Profile, tag string) (object, error) {
 	case o.WSEarlyData != 0 || o.WSEarlyDataHeader != "":
 		return nil, fmt.Errorf("cannot convert WebSocket early data to Xray")
 	}
-	stream, err := streamSettings(*p, true)
+	stream, err := streamSettings(p, true)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +299,7 @@ func hysteriaMask(o config.Outbound, q object) (object, error) {
 	return mask, nil
 }
 
-func streamSettings(p importer.Profile, allowDownload bool) (object, error) {
+func streamSettings(p *importer.Profile, allowDownload bool) (object, error) {
 	o := p.Outbound
 	stream := object{"network": o.Transport}
 	switch o.Transport {
@@ -325,6 +325,15 @@ func streamSettings(p importer.Profile, allowDownload bool) (object, error) {
 			}
 			download, hasDownload := extra["downloadSettings"]
 			delete(extra, "downloadSettings")
+			// The pinned core no longer reads this legacy SplitHTTP option.
+			// XMUX and the server-side buffer limit have different meanings.
+			if v, ok := extra["scMaxConcurrentPosts"]; ok {
+				if _, _, ok := rangeBounds(v); !ok {
+					return nil, fmt.Errorf("invalid XHTTP extra.scMaxConcurrentPosts")
+				}
+				delete(extra, "scMaxConcurrentPosts")
+				p.Ignored = joinIgnored(p.Ignored, "XHTTP extra.scMaxConcurrentPosts")
+			}
 			if err := validateExtra(extra); err != nil {
 				return nil, err
 			}
@@ -335,7 +344,7 @@ func streamSettings(p importer.Profile, allowDownload bool) (object, error) {
 				if p.Mode == "stream-one" {
 					return nil, fmt.Errorf("XHTTP stream-one cannot use downloadSettings")
 				}
-				nested, err := downloadStream(download)
+				nested, err := downloadStream(download, p)
 				if err != nil {
 					return nil, fmt.Errorf("XHTTP downloadSettings: %w", err)
 				}

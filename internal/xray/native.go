@@ -138,7 +138,17 @@ type nativeEndpoint struct {
 }
 type tcpSettings struct{ Header *struct{ Type string } }
 
+// Do not accept routing marks, interfaces, dialerProxy or arbitrary sockopts.
+type nativeSocket struct {
+	TCPFastOpen          *bool  `json:"tcpFastOpen,omitempty"`
+	TCPKeepAliveIdle     *int32 `json:"tcpKeepAliveIdle,omitempty"`
+	TCPKeepAliveInterval *int32 `json:"tcpKeepAliveInterval,omitempty"`
+	// Go TCP sockets already use TCP_NODELAY. Xray has no switch for disabling it.
+	TCPNoDelay *bool `json:"tcpNoDelay,omitempty"`
+}
+
 type nativeStream struct {
+	Sockopt                   json.RawMessage
 	Network, Method, Security string
 	TLSSettings               *struct {
 		ServerName, Fingerprint, MinVersion, MaxVersion                         string
@@ -158,7 +168,7 @@ type nativeStream struct {
 	HTTPUpgradeSettings *struct{ Path, Host string }
 	GRPCSettings        *struct {
 		ServiceName, Authority string
-		MultiMode              bool
+		Mode, MultiMode        *bool
 	}
 	TCPSettings, RawSettings *tcpSettings
 	HysteriaSettings         *struct {
@@ -178,12 +188,42 @@ type nativeOutbound struct {
 	}
 }
 
-func nativeProfile(raw json.RawMessage) (config.Outbound, error) {
+func buildNative(raw json.RawMessage, tag string) (importer.Profile, object, error) {
 	var n nativeOutbound
-	var o config.Outbound
+	var p importer.Profile
 	if err := decodeJSON(string(raw), &n); err != nil {
-		return o, err
+		return p, nil, err
 	}
+	o, err := n.profile()
+	if err != nil {
+		return p, nil, err
+	}
+	p = importer.StoredProfile(o)
+	out, err := buildOutbound(&p, tag)
+	if err != nil {
+		return p, nil, err
+	}
+	if sock := n.StreamSettings.Sockopt; len(sock) > 0 && string(sock) != "null" {
+		var options nativeSocket
+		if err := decodeJSON(string(sock), &options); err != nil {
+			return p, nil, fmt.Errorf("sockopt: %w", err)
+		}
+		if options.TCPNoDelay != nil && !*options.TCPNoDelay {
+			return p, nil, fmt.Errorf("unsupported sockopt.tcpNoDelay=false")
+		}
+		options.TCPNoDelay = nil
+		out["streamSettings"].(object)["sockopt"] = options
+		// The ordinary URI editor cannot represent socket settings. Preserve
+		// the original profile in the JSON editor for standalone imports.
+		p.Outbound = config.Outbound{Enabled: true, Type: "xray", Label: n.Tag, XrayProfile: compact(raw)}
+	} else {
+		p.Outbound.Xray = p.XrayOptions
+	}
+	return p, out, nil
+}
+
+func (n nativeOutbound) profile() (config.Outbound, error) {
+	var o config.Outbound
 	switch strings.ToLower(n.Protocol) {
 	case "vless", "trojan", "hysteria", "hysteria2", "shadowsocks":
 	case "freedom", "blackhole", "loopback", "dns":
@@ -225,12 +265,7 @@ func nativeProfile(raw json.RawMessage) (config.Outbound, error) {
 	if err != nil {
 		return o, err
 	}
-	p := importer.StoredProfile(o)
-	if _, err := buildOutbound(&p, "check"); err != nil {
-		return o, err
-	}
-	p.Outbound.Xray = p.XrayOptions
-	return p.Outbound, nil
+	return o, nil
 }
 
 func applyStream(o config.Outbound, st nativeStream, version int) (config.Outbound, error) {
@@ -336,7 +371,13 @@ func applyStream(o config.Outbound, st nativeStream, version int) (config.Outbou
 		o.Transport = "grpc"
 		if g := st.GRPCSettings; g != nil {
 			o.GRPCServiceName, x.Authority = g.ServiceName, g.Authority
-			if g.MultiMode {
+			if g.Mode != nil {
+				if g.MultiMode != nil && *g.MultiMode != *g.Mode {
+					return o, fmt.Errorf("conflicting gRPC mode and multiMode")
+				}
+				g.MultiMode = g.Mode
+			}
+			if g.MultiMode != nil && *g.MultiMode {
 				x.Mode = "multi"
 			}
 			st.GRPCSettings = nil
@@ -365,7 +406,7 @@ func applyStream(o config.Outbound, st nativeStream, version int) (config.Outbou
 
 // Xray dereferences the download destination and expects XHTTP protocol
 // settings at dial time. Rebuild the stream from known fields only.
-func downloadStream(value any) (object, error) {
+func downloadStream(value any, parent *importer.Profile) (object, error) {
 	var d struct {
 		Address string
 		Port    int
@@ -380,6 +421,9 @@ func downloadStream(value any) (object, error) {
 	if d.Port < 1 || d.Port > 65535 {
 		return nil, fmt.Errorf("expected port 1-65535")
 	}
+	if len(d.Sockopt) > 0 {
+		return nil, fmt.Errorf("unsupported downloadSettings.sockopt")
+	}
 	o, err := applyStream(config.Outbound{}, d.nativeStream, 0)
 	if err != nil {
 		return nil, err
@@ -390,10 +434,12 @@ func downloadStream(value any) (object, error) {
 	if o.Insecure {
 		return nil, fmt.Errorf("Xray no longer supports allowInsecure")
 	}
-	stream, err := streamSettings(importer.StoredProfile(o), false)
+	p := importer.StoredProfile(o)
+	stream, err := streamSettings(&p, false)
 	if err != nil {
 		return nil, err
 	}
+	parent.Ignored = joinIgnored(parent.Ignored, p.Ignored)
 	stream["address"], stream["port"] = d.Address, d.Port
 	return stream, nil
 }

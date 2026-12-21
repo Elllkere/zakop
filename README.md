@@ -5,6 +5,8 @@
 
 **English version:** [README_EN.md](README_EN.md)
 
+Для Windows есть отдельная версия — [zakopW](https://github.com/Elllkere/zakopW).
+
 Для LAN-клиентов `nftables` выбирает трафик по правилам до входа в Xray.
 Прямые соединения обходят ядро. Xray обслуживает DNS и FakeDNS, принимает
 выбранные соединения через TPROXY и отправляет их через заданный прокси.

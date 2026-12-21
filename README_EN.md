@@ -7,6 +7,8 @@ outbound executor.
 
 Russian README: [README.md](README.md)
 
+For Windows, see [zakopW](https://github.com/Elllkere/zakopW).
+
 ## Install
 
 ```sh

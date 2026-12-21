@@ -269,3 +269,23 @@ config rule 'select'
 		t.Fatalf("agents: %v", agents)
 	}
 }
+
+func TestConfirmedPlaceholderDoesNotBecomeUnrelatedGroup(t *testing.T) {
+	fixture, err := os.ReadFile("../../internal/xray/testdata/happ.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	happ := strings.TrimSuffix(strings.TrimSpace(string(fixture)), "]") + `,{"remarks":"Title","outbounds":[{"protocol":"vless","tag":"fake","settings":{"address":"123","port":443,"id":"example"}}]}]`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() == "Happ/2.0" {
+			fmt.Fprint(w, happ)
+			return
+		}
+		fmt.Fprintln(w, "vless://example@123:443#Title")
+	}))
+	defer server.Close()
+	nodes, warning, err := subscriptionNodes(config.Defaults(), config.Subscription{Name: "test", URL: server.URL})
+	if err != nil || len(nodes) != 2 || nodes[0].Outbound.Server != "123" || nodes[1].Outbound.Type != "balancer" || !strings.Contains(warning, "no matching balancer") || strings.Contains(warning, "refresh the subscription") {
+		t.Fatal("numeric title misidentified", err, warning)
+	}
+}

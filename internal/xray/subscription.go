@@ -51,6 +51,16 @@ func editableLink(raw string) (importer.Node, error) {
 	return profileNode(p, raw), nil
 }
 
+func joinIgnored(existing, extra string) string {
+	if existing == "" {
+		return extra
+	}
+	if extra == "" || strings.Contains(", "+existing+", ", ", "+extra+", ") {
+		return existing
+	}
+	return existing + ", " + extra
+}
+
 func ParseSubscription(data string) ([]importer.Node, string, error) {
 	text := importer.SubscriptionText(data)
 	if !strings.HasPrefix(text, "[") && !strings.HasPrefix(text, "{") {
@@ -109,11 +119,11 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 			}
 			sort.Strings(ignored)
 		}
-		add := func(o config.Outbound, raw string) {
+		add := func(o config.Outbound, raw, skipped string) {
 			if o.Label == "" {
 				o.Label = o.Server
 			}
-			nodes = append(nodes, importer.Node{Outbound: o, Raw: raw, Ignored: strings.Join(ignored, ", ")})
+			nodes = append(nodes, importer.Node{Outbound: o, Raw: raw, Ignored: joinIgnored(strings.Join(ignored, ", "), skipped)})
 		}
 		for _, raw := range routing.Balancers {
 			var b balancerSpec
@@ -131,6 +141,7 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 				group["burstObservatory"] = burst
 			}
 			var members []json.RawMessage
+			var skipped string
 			for _, out := range outs {
 				var id struct{ Tag string }
 				json.Unmarshal(out, &id)
@@ -140,10 +151,16 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 						return nil, "", fmt.Errorf("expanded balancer profiles exceed 16 MiB")
 					}
 					members = append(members, out)
+					if strings.Contains(string(out), "scMaxConcurrentPosts") {
+						if p, _, err := buildNative(out, "check"); err == nil {
+							skipped = joinIgnored(skipped, p.Ignored)
+						}
+					}
 				}
 			}
 			group["outbounds"] = members
-			add(config.Outbound{Enabled: true, Label: name, Type: "balancer", XrayProfile: compact(group)}, "balancer:"+name)
+			o := config.Outbound{Enabled: true, Label: name, Type: "balancer", XrayProfile: compact(group)}
+			add(o, "balancer:"+name, skipped)
 		}
 		if len(routing.Balancers) > 0 {
 			continue
@@ -157,14 +174,21 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 			case "blackhole", "freedom", "dns", "loopback":
 				continue
 			}
-			o, err := nativeProfile(raw)
+			p, _, err := buildNative(raw, "check")
+			o := p.Outbound
 			if err != nil {
-				o = config.Outbound{Enabled: true, Label: id.Tag, Type: "xray", XrayProfile: compact(raw)}
+				// Preserve the numeric marker even in a JSON-only profile so
+				// matching cannot substitute an unrelated singleton balancer.
+				marker := ""
+				if importer.NumericServer(o.Server) {
+					marker = o.Server
+				}
+				o = config.Outbound{Enabled: true, Label: id.Tag, Type: "xray", Server: marker, XrayProfile: compact(raw)}
 			}
 			if label != "" {
 				o.Label = label
 			}
-			add(o, string(raw))
+			add(o, string(raw), p.Ignored)
 		}
 	}
 	if len(nodes) == 0 {

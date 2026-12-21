@@ -202,6 +202,9 @@ function balancerCards() {
 	for (const selector of [ ['eu', 'eu1'], 'eu' ]) {
 		const rows = servers({ balancer: { ...balancer, selector }, outbounds: profile.outbounds });
 		assert.deepEqual(rows, ['a.test:443 · eu1 · Download via down.test:9443', 'b.test:8443 · backup · Fallback · Deprecated (Trojan)']);
+		const closed = servers({ balancer: { ...balancer, selector, fallbackTag: 'stop' },
+			outbounds: profile.outbounds.concat({ tag: 'stop', protocol: 'blackhole' }) });
+		assert.deepEqual(closed, [rows[0]]);
 	}
 }
 
