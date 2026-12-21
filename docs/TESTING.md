@@ -64,16 +64,10 @@ ip -4 rule show
 ip -4 route show table 101
 ```
 
-Validate sing-box config:
+Validate Xray config:
 
 ```sh
-/usr/libexec/zakop/sing-box check -c /tmp/zakop/sing-box.json
-```
-
-or, if system sing-box is used:
-
-```sh
-sing-box check -c /tmp/zakop/sing-box.json
+/usr/libexec/zakop/xray run -test -config /tmp/zakop/xray.json
 ```
 
 ## DNS Tests
@@ -86,7 +80,7 @@ dig @127.0.0.1 -p 5353 youtube.com AAAA
 dig @127.0.0.1 -p 5353 example.org A
 ```
 
-sing-box DNS listeners:
+Xray DNS listeners:
 
 ```sh
 dig @127.0.0.1 -p 15353 youtube.com A
@@ -195,12 +189,12 @@ grep -n "zakopd providers update" /etc/crontabs/root
 
 Verify on actual OpenWrt/ImmortalWrt LuCI:
 
-- General shows zakop/sing-box status and versions.
+- General shows zakop/Xray status and versions.
 - General Start/Stop calls `/etc/init.d/zakop start|stop`.
 - General Autostart calls `/etc/init.d/zakop enable|disable`.
 - General exposes DNS preset/mode/outbound/transport and routing mode.
 - Advanced contains DNS listener, FakeIP range, AAAA filter, dnsmasq, LAN,
-  sing-box listener, TProxy and nft settings.
+  Xray listener, TProxy and nft settings.
 - Rules page writes explicit `enabled` and `priority`.
 - Moving rules rewrites priority as `100`, `200`, `300`, ...
 - Rules page writes only current matcher fields, not deprecated aliases.
@@ -227,9 +221,6 @@ uci show zakop
 
 ```sh
 zakopd debug
-logread | grep -E 'zakopd|sing-box|dnsmasq' | tail -n 120
-grep -nE 'rule_set|rule-set|/tmp/sing-box/rulesets|"detour": "direct"' /tmp/zakop/sing-box.json
+logread | grep -E 'zakopd|dnsmasq' | tail -n 120
+zakopd logs xray
 ```
-
-The grep check should not find legacy sing-box rule-set paths or
-`"detour": "direct"`.

@@ -89,7 +89,7 @@ func TestFakeIPAStillForwards(t *testing.T) {
 		FilterAAAAForFakeIP: true,
 	}
 	if _, ok := p.localResponse(testQuery(qTypeA), "192.168.8.10"); ok {
-		t.Fatal("A query must be forwarded to sing-box FakeIP DNS")
+		t.Fatal("A query must be forwarded to xray FakeIP DNS")
 	}
 }
 

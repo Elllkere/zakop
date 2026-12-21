@@ -27,7 +27,7 @@ function addOutboundChoices(option) {
 		if (tag == '' || tag == 'direct' || tag == 'blocked' || tag == 'block' || tag == 'proxy_default')
 			return;
 
-		if (first == '')
+		if (first == '' && zakopUI.outboundValidation(tag) === true)
 			first = tag;
 		option.value(tag, label || tag);
 	});
@@ -39,6 +39,7 @@ function addOutboundChoices(option) {
 			option.value(tag, _('Pool: %s').format(label || tag));
 	});
 
+	zakopUI.disableUnsupportedChoices(option);
 	option.default = first;
 	return first;
 }
@@ -75,7 +76,7 @@ function rewriteClientState() {
 
 		if (tag == '' || tag == 'direct' || tag == 'blocked' || tag == 'block' || tag == 'proxy_default')
 			return;
-		if (first == '')
+		if (first == '' && zakopUI.outboundValidation(tag) === true)
 			first = tag;
 		available[tag] = true;
 	});
@@ -285,7 +286,7 @@ function addDeviceSuggestions(modalSection) {
 
 return view.extend({
 	load: function() {
-		return uci.load('zakop').then(function() {
+		return zakopUI.loadOutbounds().then(function() {
 			zakopUI.syncRulesTab();
 		});
 	},
@@ -348,7 +349,7 @@ return view.extend({
 			if (!outboundTagExists(value))
 				return _('Add a proxy on the Outbounds page first.');
 
-			return true;
+			return zakopUI.outboundValidation(value);
 		};
 		o.editable = true;
 

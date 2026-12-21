@@ -1,6 +1,6 @@
 # Outbounds
 
-`outbound` - это sing-box proxy profile, который выбирается в `rule` с
+`outbound` - это Xray proxy profile, который выбирается в `rule` с
 `action=proxy` или в client policy с `policy=proxy`.
 
 Термины `direct`, `blocked`, `proxy`, `outbound`, `import`, `subscription`
@@ -13,7 +13,7 @@ Built-in outbound tags:
 - `direct`
 - `blocked`
 
-Они всегда генерируются для sing-box и не должны создаваться как
+Это зарезервированные действия. Их нельзя создавать как
 `config outbound`.
 
 `proxy_default` deprecated. LuCI не должен создавать или предлагать
@@ -45,10 +45,8 @@ Protocol-specific fields находятся в edit dialog. Pools и subscriptio
 
 ## Latency Test
 
-LuCI Outbounds page exposes `Test latency`. The test starts temporary sing-box
-with a Clash API controller bound to localhost. It calls sing-box's native
-`GET /proxies/{tag}/delay` URLTest endpoint for every real outbound and writes
-the result into the read-only delay indicator on each outbound card.
+LuCI runs curl through temporary loopback HTTP listeners in Xray and shows
+the measured request time on each outbound card.
 The fastest successful result is highlighted; failed nodes show the error in
 the indicator tooltip. LuCI polls one background `-progress` job with short
 direct CGI-IO calls and updates cards incrementally. A transient polling
@@ -68,9 +66,8 @@ zakopd outbounds latency
 zakopd outbounds latency my_outbound
 ```
 
-The first successful URLTest pass warms DNS and protocol state and is discarded;
-the second pass is reported. The value is sing-box URLTest delay through the
-proxy, not curl process startup time and not an ICMP echo to the server address.
+A warm-up pass precedes the timed pass. The displayed value comes from
+curl's `time_total` in milliseconds.
 This also verifies that proxy authentication and transport settings work. The
 test does not create an `auto`/`urltest` routing outbound or change rule routing.
 
@@ -91,11 +88,9 @@ config outbound_pool 'main_pool'
 ```
 
 The list order is the priority order. zakopd checks `primary` first and stops at
-the first successful sing-box delay probe. It selects that member through the
-localhost-only sing-box Clash API. If `primary` recovers, the next check returns
-the pool to it. This is deterministic failover, not URLTest lowest-latency load
-balancing. A selection change interrupts existing connections so new
-connections immediately use the selected member.
+the first successful HTTP probe through the configured Xray tunnels.
+It requests the selected member via the local Xray API and returns to a
+higher-priority member when it recovers. New connections use that selection.
 
 Pool constraints:
 
@@ -133,8 +128,8 @@ LuCI не создает proxy rule, а backend validation отклоняет т
 
 - IP/CIDR/provider packet matches направляются nftables на TProxy inbound
   выбранного outbound;
-- FakeIP domain matches восстанавливают домен через sing-box FakeIP mapping и
-  затем попадают в ordered sing-box domain route rule с тем же outbound.
+- FakeIP domain matches восстанавливают домен через Xray FakeIP mapping и
+  затем попадают в ordered Xray domain route rule с тем же outbound.
 
 ## Client Selection
 
@@ -180,6 +175,48 @@ Imported nodes:
 - are visible as cards on the Outbounds page;
 - are selectable in Rules outbound dropdown;
 - are ordinary editable outbounds.
+
+## Балансировщики Xray
+
+Импорт принимает объект конфигурации Xray, массив конфигураций и текст
+в Base64. При числовом адресе в обычной подписке zakop повторяет запрос
+с `User-Agent: Happ/2.0` по тому же маршруту. Сопоставление идёт по имени
+в пределах подписки. Если заглушка и балансировщик единственные, их имена
+могут различаться. Если сервер перестал возвращать ранее сопоставленный
+балансировщик, обновление завершается ошибкой и сохраняет старую подписку.
+
+Каждый элемент `routing.balancers` получает отдельную карточку и один тег
+для правил, DNS и обновлений. Раскройте количество серверов в Outbounds.
+В списке указаны адреса, порты и исходные теги. Резервный выход отмечен
+отдельно и учитывается один раз. В Edit доступен JSON с реквизитами
+подключения. Изменения из подписки перезапишут ручные правки при обновлении.
+
+- `selector` и `burstObservatory.subjectSelector` сопоставляются с началом
+  исходных тегов. Одинаковые префиксы в разных группах изолированы.
+- `leastLoad` и `leastPing` используют `burstObservatory.pingConfig`.
+  Поддерживаются также `random` и `roundRobin`. `fallbackTag` должен указывать
+  на конкретный прокси внутри конфигурации. До успешной проверки серверов
+  `leastLoad` использует резерв. Без резерва возможна временная блокировка.
+- В одном процессе Xray активные группы используют общий `pingConfig`.
+  Настройки задаёт первая используемая группа с `burstObservatory` в порядке
+  UCI. Если параметры различаются, карточка в Outbounds покажет имя этой группы.
+  Сортировка карточек на выбор не влияет. У каждой группы сохраняются собственные
+  серверы, стратегия и резерв. После выключения первой группы Xray берёт настройки
+  следующей активной группы при пересборке конфигурации.
+- Для неиспользуемых групп фоновых проверок нет. Кнопки Test и Test all проверяют
+  каждую группу отдельно с её собственными настройками. Одно значение задержки
+  показывает результат запроса через выбранный Xray выход, включая возможный резерв.
+- Через прокси проверяется `destination`. Если запрос не удался и задан
+  `pingConfig.connectivity`, Xray проверяет доступность интернета напрямую с роутера.
+  Используйте HTTP или HTTPS с публичным IPv4 или доменным именем. Переходов
+  по редиректам нет. Непригодный URL пропускается с предупреждением в Outbounds.
+  Если локальный или зарезервированный IP обнаружен при подключении после DNS,
+  Xray пропускает прямую проверку и пишет предупреждение в свой журнал.
+  Сохранённый профиль можно исправить в Edit.
+- Внешние правила, входящие порты, DNS, скрипты и системные настройки
+  не заменяют политику zakop. Неизвестные параметры прокси и балансировщиков
+  отмечаются в Outbounds. Исправьте несовместимые записи перед выбором.
+  Полный пример с тестовыми данными есть в [happ.json](../internal/xray/testdata/happ.json).
 
 ## Subscriptions
 
@@ -248,7 +285,7 @@ UUID/пароля, даже если изменились название ил�
 ## update_via proxy
 
 `update_via 'proxy'` does not change nft routing and does not capture
-router-self traffic. It starts temporary sing-box local mixed proxy and uses
+router-self traffic. It starts a temporary loopback Xray HTTP proxy and uses
 `curl` through selected outbound.
 
 ```uci

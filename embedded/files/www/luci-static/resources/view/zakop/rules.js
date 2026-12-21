@@ -97,7 +97,7 @@ function rewriteRuleState() {
 
 return view.extend({
 	load: function() {
-		return uci.load('zakop').then(function() {
+		return zakopUI.loadOutbounds().then(function() {
 			zakopUI.syncRulesTab();
 		});
 	},

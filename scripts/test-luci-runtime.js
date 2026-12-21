@@ -40,12 +40,178 @@ function fixture(pending) {
 	return { helper, calls, modals, links, api, fsApi, get reloaded() { return reloaded; } };
 }
 
+function dnsListenerOptions() {
+	const source = fs.readFileSync('embedded/files/www/luci-static/resources/view/zakop/advanced.js', 'utf8');
+	const page = new Function('form', 'uci', 'view', 'zakopI18n', 'zakopUI', source);
+	function fields(values) {
+		const names = [];
+		class Map {
+			section() { return { option(type, name) { names.push(name); return {}; } }; }
+			render() { return names.filter(name => /^(core|singbox)_/.test(name)); }
+		}
+		return page({ Map }, { get: (config, section, key) => values[key] }, { extend: obj => obj },
+			{ translate: text => text }, { syncRulesTab() {} }).render();
+	}
+	const current = ['core_dns_fakeip', 'core_dns_real_direct', 'core_dns_real_proxy'];
+	assert.deepEqual(fields({}), current);
+	const old = { singbox_bin: '/unused', singbox_dns: '127.0.0.1:12300', singbox_dns_real_proxy: '127.0.0.1:12301' };
+	assert.deepEqual(fields(old), ['singbox_dns', 'core_dns_real_direct', 'singbox_dns_real_proxy']);
+	old.singbox_dns_fakeip = '127.0.0.1:12302';
+	assert.equal(fields(old)[0], 'singbox_dns_fakeip');
+	old.core_dns_fakeip = '127.0.0.1:12303';
+	assert.equal(fields(old)[0], 'core_dns_fakeip');
+}
+
+async function xrayUpdates() {
+	const source = fs.readFileSync('embedded/files/www/luci-static/resources/view/zakop/general.js', 'utf8');
+	const button = { classList: { toggle() {} } }, latest = {}, status = {}, modals = [];
+	const document = { getElementById: id => ({ querySelector: () =>
+		id.endsWith('_zakop_update') ? button : id.endsWith('_latest_version') ? latest : status }) };
+	const helper = fixture({}).helper;
+	let response, reloads = 0, upgrades = 0;
+	const view = new Function('view', 'zakopUI', 'zakopI18n', 'fs', 'ui', 'document', 'window', 'L', 'E', source)(
+		{ extend: obj => obj }, helper, { translate: s => s }, { exec: async path => {
+			assert.equal(path, '/usr/share/zakop/check-version.sh');
+			return response;
+		} }, { showModal: (...args) => modals.push(args) }, document,
+		{ setTimeout: fn => fn(), location: { reload() { reloads++; } } },
+		{ bind: (fn, ctx) => fn.bind(ctx) }, (...args) => args);
+	view.map = {};
+	view.updateOption = {};
+	view.updateState = {};
+	response = { code: 1 };
+	await view.refreshUpdateState();
+	assert.equal(button.disabled, true);
+	assert.equal(status.textContent, 'Xray release unavailable');
+	response = { code: 0, stdout: 'current=v2.5.0-xray\nlatest=v2.6.1-xray\nstatus=available\n' };
+	view.map.readonly = true;
+	await view.refreshUpdateState();
+	assert.equal(button.disabled, true);
+	view.map.readonly = false;
+	await view.refreshUpdateState();
+	assert.equal(button.disabled, false);
+	assert.equal(view.updateOption.readonly, false);
+	assert.equal(latest.textContent, 'v2.6.1-xray');
+	helper.runJob = async action => {
+		assert.equal(action, 'upgrade');
+		return ++upgrades == 1 ? { code: 1, stderr: 'previous zakop installation restored' } : { code: 0 };
+	};
+	await view.handleUpgrade();
+	assert.match(JSON.stringify(modals.at(-1)), /previous zakop installation restored/);
+	assert.equal(reloads, 0);
+	await view.handleUpgrade();
+	assert.equal(reloads, 1);
+	assert.equal(upgrades, 2);
+}
+
+async function compatibility() {
+	const { helper, api, fsApi } = fixture({});
+	const entries = [
+		{ '.name': 'bad', type: 'vless', insecure: '1' },
+		{ '.name': 'old', type: 'trojan', transport: 'ws' },
+		{ '.name': 'grpc', type: 'vless', transport: 'grpc' },
+		{ '.name': 'upgrade', type: 'vless', transport: 'httpupgrade' },
+		{ '.name': 'se-hyst', type: 'hysteria2', import_ignored: 'fp' },
+		{ '.name': 'se-vless', type: 'vless', reality: '1', import_ignored: 'support-x25519mlkem768' },
+		{ '.name': 'mixed', type: 'hysteria2', import_ignored: 'fp, mux' },
+		{ '.name': 'partial', import_ignored: 'mux, unknown', imported: '1', import_checked: '1' },
+		{ '.name': 'legacy', imported: '1' }, { '.name': 'ok', transport: 'xhttp' },
+		{ '.name': 'auto1', type: 'balancer', label: 'First group' },
+		{ '.name': 'auto2', type: 'balancer' }
+	];
+	api.load = async () => {};
+	api.sections = (conf, type, cb) => (type === 'outbound' ? entries :
+		[{ '.name': 'pool', outbound: ['old', 'bad', 'partial'] },
+		 { '.name': 'main_pool', outbound: ['old', 'partial'] }]).forEach(s => cb(s, s['.name']));
+	fsApi.exec = async (path, args) => {
+		assert.equal(path, '/usr/bin/zakopd');
+		assert.deepEqual(args, ['outbounds', 'compatibility']);
+		return { code: 0, stdout: JSON.stringify({ bad: 'allowInsecure', auto2: { shared_with: 'auto1', connectivity_ignored: true } }) };
+	};
+	await helper.loadOutbounds();
+	assert.match(helper.outboundValidation('bad'), /allowInsecure/);
+	assert.equal(helper.outboundValidation('auto2'), true);
+	assert.match(helper.outboundNotice('auto2').text, /pingConfig of First group/);
+	assert.match(helper.outboundNotice('auto2').text, /Skipped connectivity/);
+	assert.match(helper.outboundValidation('pool'), /allowInsecure/);
+	for (const [tag, title] of [['old', 'Trojan, WebSocket'], ['grpc', 'gRPC'], ['upgrade', 'HTTPUpgrade']]) {
+		assert.equal(helper.outboundNotice(tag).text, 'RU:Deprecated');
+		assert.equal(helper.outboundNotice(tag).title, title);
+		assert.equal(helper.outboundValidation(tag), true);
+	}
+	for (const tag of ['se-hyst', 'se-vless']) {
+		assert.equal(helper.outboundNotice(tag), undefined);
+		assert.equal(helper.outboundValidation(tag), true);
+	}
+	assert.match(helper.outboundNotice('mixed').text, /ignored mux$/);
+	assert.match(helper.outboundNotice('partial').text, /ignored mux/);
+	assert.match(helper.outboundNotice('legacy').text, /Old import/);
+	assert.equal(helper.outboundNotice('main_pool'), undefined);
+	for (const tag of ['old','partial','legacy','ok']) assert.equal(helper.outboundValidation(tag), true);
+	const fields = fs.readFileSync('embedded/files/www/luci-static/resources/zakop/ruleform.js', 'utf8');
+	const choices = new Function('uci','zakopI18n','zakopUI',fields.slice(0, fields.indexOf('return baseclass.extend')) +
+		'return { firstOutboundTag, outboundTagExists, addOutboundChoices };')(api, { translate: s => s }, helper);
+	const labels = {};
+	const select = {
+		value: (k, label) => { labels[k] = label; },
+		renderWidget(sid, index, cfgvalue) {
+			const options = Object.keys(labels).map(value => ({ value, disabled: false, selected: value === cfgvalue, style: {} }));
+			return { querySelector: name => name === 'select' ? { options } : null };
+		}
+	};
+	choices.addOutboundChoices(select);
+	assert.equal(choices.firstOutboundTag(), 'old');
+	assert.equal(select.default, 'old');
+	assert.equal(choices.outboundTagExists('bad'), true);
+	for (const tag of Object.keys(labels))
+		assert.equal(labels[tag], ['pool', 'main_pool'].includes(tag) ? 'Pool: ' + tag : tag === 'auto1' ? 'First group' : tag);
+	for (const current of ['bad', 'partial', 'main_pool']) {
+		const options = select.renderWidget('rule', 0, current).querySelector('select').options;
+		assert.deepEqual(options.filter(o => o.selected).map(o => o.value), [current]);
+		assert.deepEqual(options.filter(o => o.disabled).map(o => o.value), ['bad', 'pool']);
+		assert.ok(options.filter(o => o.disabled).every(o => o.style.color === 'GrayText'));
+	}
+	const members = entries.map(s => ({
+		attrs: { 'data-value': s['.name'] }, style: {},
+		getAttribute(key) { return this.attrs[key]; },
+		setAttribute(key, value) { this.attrs[key] = value; }
+	}));
+	const list = { renderWidget: () => ({
+		querySelector: () => null,
+		querySelectorAll: selector => selector === 'li[data-value]' ? members : [],
+		addEventListener(name, fn) { this[name] = fn; }
+	}) };
+	helper.disableUnsupportedChoices(list);
+	const widget = list.renderWidget();
+	assert.equal(members[0].attrs['aria-disabled'], 'true');
+	assert.ok(members.slice(1).every(item => !('unselectable' in item.attrs)));
+	delete members[0].attrs.unselectable;
+	widget['cbi-dynlist-change']();
+	assert.equal(members[0].attrs.unselectable, '');
+	fsApi.exec = async () => { throw Error('unavailable'); };
+	await helper.loadOutbounds();
+	assert.match(helper.outboundNotice('ok').text, /check failed/);
+}
+
+function balancerCards() {
+	const source = fs.readFileSync('embedded/files/www/luci-static/resources/zakop/outboundcards.js', 'utf8');
+	const servers = new Function('zakopI18n', 'zakopUI', source.split('return baseclass.extend')[0] + 'return servers;')({ translate: s => s }, fixture({}).helper);
+	const profile = JSON.parse(fs.readFileSync('internal/xray/testdata/happ.json', 'utf8'))[0];
+	const balancer = profile.routing.balancers[0];
+	profile.outbounds[0].streamSettings.xhttpSettings.extra.downloadSettings = { address: 'down.test', port: 9443 };
+	for (const selector of [ ['eu', 'eu1'], 'eu' ]) {
+		const rows = servers({ balancer: { ...balancer, selector }, outbounds: profile.outbounds });
+		assert.deepEqual(rows, ['a.test:443 · eu1 · Download via down.test:9443', 'b.test:8443 · backup · Fallback · Deprecated (Trojan)']);
+	}
+}
+
 async function subscriptions() {
 	const sections = [], calls = [];
 	class Map {
 		section(type, name) {
 			const section = { type, name, options: [], option(type, name) {
-				const option = { type, option: name, map: this.map, value() {}, depends() {} };
+				const option = { type, option: name, map: this.map, choices: [], value(v) { this.choices.push(v); }, dependencies: [], depends(...args) { this.dependencies.push(args); } };
+				option.keylist = option.choices;
 				this.options.push(option);
 				return option;
 			} };
@@ -65,6 +231,8 @@ async function subscriptions() {
 	}));
 	const doc = { querySelectorAll: () => buttons, querySelector: () => null };
 	const helper = {
+		disableUnsupportedChoices() {},
+		loadOutbounds: async () => {},
 		syncRulesTab() {},
 		runJob: async (name, args) => {
 			calls.push(name + ':' + args[0]);
@@ -73,10 +241,12 @@ async function subscriptions() {
 		restart: async () => calls.push('restart'),
 		notify: (message, severity) => notifications.push([message, severity])
 	};
+	const stored = {};
 	const page = new Function('view', 'fs', 'form', 'ui', 'uci', 'zakopI18n', 'zakopUI', 'outboundCards', 'L', 'E', 'document', source)(
 		{ extend: obj => obj }, {}, { Map, GridSection: function() {} },
 		{ hideModal: () => calls.push('hide') },
-		{ get() {}, sections() {}, unload: () => calls.push('unload') }, { translate: text => text }, helper, {},
+		{ get: (_, id, key) => stored[key], unset: (_, id, key) => delete stored[key],
+			sections: () => [{ '.name': 'other_sub' }], unload: () => calls.push('unload') }, { translate: text => text }, helper, {},
 		{ bind: (fn, self) => fn.bind(self), toArray: value => value || [] }, () => ({}), doc);
 	page.render();
 	const sub = sections.find(section => section.name === 'subscription');
@@ -97,12 +267,55 @@ async function subscriptions() {
 	await pending;
 	assert.deepEqual(calls.slice(-4), ['restart', 'unload', 'parent.load', 'parent.reset']);
 	assert.deepEqual(notifications, [['Subscription "new_sub" updated.', 'success']]);
+	const warning = 'Skipped 1: #2: unsupported Shadowsocks method for Xray';
+	helper.runJob = async () => ({ code: 0, stderr: warning });
+	await page.handleSubscriptionUpdate('new_sub');
+	assert.equal(notifications.at(-1)[1], 'warning');
+	assert.ok(notifications.at(-1)[0].includes(warning));
+	await page.handleSubscriptionUpdateAll();
+	assert.ok(notifications.at(-1)[0].includes('other_sub'));
+	assert.ok(notifications.at(-1)[0].includes(warning));
 	assert.ok(buttons.every(button => !button.disabled));
 	calls.length = 0;
 	await update.onclick.call({ map: { save: async () => { throw Error('invalid URL'); } } }, {}, 'new_sub');
 	assert.deepEqual(calls, []);
 	assert.deepEqual(notifications.at(-1), ['invalid URL', 'danger']);
 	assert.ok(buttons.every(button => !button.disabled));
+
+	const field = name => sections.flatMap(s => s.options).find(o => o.option === name);
+	assert.ok(field('utls_fingerprint').choices.includes('edge'));
+	assert.ok(field('utls_fingerprint').dependencies.some(([k, v]) => k === 'type' && v === 'hysteria2'));
+	const legacy = ['insecure', 'ech', 'ech_config', 'ech_config_path', 'websocket_early_data', 'websocket_early_data_header'];
+	const transport = field('transport');
+	for (const name of legacy) assert.equal(field(name), undefined);
+	assert.deepEqual(field('packet_encoding').choices, ['', 'xudp']);
+	assert.deepEqual(field('method').choices.filter(Boolean), [
+		'2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305',
+		'aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305'
+	]);
+	Object.assign(stored, { method: 'rc4-md5', tls_insecure: '1', ech: '1', ech_config_path: 'file',
+		websocket_early_data: '2048', packet_encoding: 'packetaddr', xray_ech: 'native' });
+	assert.equal(field('method').cfgvalue('node'), '');
+	field('packet_encoding').remove('node');
+	field('_clear_legacy').write('node', '0');
+	assert.equal(stored.packet_encoding, 'packetaddr');
+	assert.equal(stored.tls_insecure, '1');
+	field('_clear_legacy').write('node', '1');
+	assert.deepEqual(stored, { method: 'rc4-md5', xray_ech: 'native' });
+	stored.method = 'aead_aes_128_gcm';
+	assert.equal(field('method').cfgvalue('node'), 'aes-128-gcm');
+	assert.ok(transport.choices.includes('xhttp'));
+	assert.equal(transport.choices.includes('quic'), false);
+	transport.formvalue = () => 'xhttp';
+	assert.equal(field('xray_mode').validate('node', 'packet-up'), true);
+	assert.notEqual(field('xray_mode').validate('node', 'multi'), true);
+	transport.formvalue = () => 'grpc';
+	assert.equal(field('xray_mode').validate('node', 'multi'), true);
+	for (const name of ['xray_finalmask', 'xhttp_extra']) {
+		assert.equal(field(name).validate('node', '{}'), true);
+		assert.notEqual(field(name).validate('node', '[]'), true);
+		assert.notEqual(field(name).validate('node', 'invalid'), true);
+	}
 }
 
 async function clientForms() {
@@ -163,9 +376,10 @@ async function clientForms() {
 	} };
 	const validation = { parseIPv4: ip => /^([0-9]+\.){3}[0-9]+$/.test(ip) ? ip.split('.').map(Number) : null };
 	const L = { toArray: value => value == null ? [] : Array.isArray(value) ? value : [value] };
-	const ruleForm = new Function('baseclass', 'form', 'uci', 'zakopI18n', fields)({ extend: obj => obj }, form, api, translation);
+	const uiHelper = { syncRulesTab() {}, disableUnsupportedChoices() {} };
+	const ruleForm = new Function('baseclass', 'form', 'uci', 'zakopI18n', 'zakopUI', fields)({ extend: obj => obj }, form, api, translation, uiHelper);
 	const page = new Function('rpc', 'form', 'uci', 'view', 'validation', 'zakopI18n', 'zakopUI', 'ruleForm', 'L', 'E', source)(
-		rpc, form, api, { extend: obj => obj }, validation, translation, { syncRulesTab() {} }, ruleForm, L, tag);
+		rpc, form, api, { extend: obj => obj }, validation, translation, uiHelper, ruleForm, L, tag);
 	page.render();
 	const grid = sections.client_rule;
 	await grid.load();
@@ -311,6 +525,10 @@ function ruleBackups() {
 	const changed = fixture({ zakop: [['set', 'main', 'enabled', '1']] });
 	await changed.helper.commitConfig();
 	assert.equal(changed.calls.filter(call => call[0] === 'commit').length, 1);
+	dnsListenerOptions();
+	await xrayUpdates();
+	await compatibility();
+	balancerCards();
 	await subscriptions();
 	await clientForms();
 	ruleBackups();

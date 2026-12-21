@@ -65,11 +65,9 @@ type Main struct {
 	DNSUpstreamPath       string
 	ManageDNSMasq         bool
 	FilterAAAAForFakeIP   bool
-	SingBoxBin            string
-	SingBoxDNS            string
-	SingBoxDNSFakeIP      string
-	SingBoxDNSRealDirect  string
-	SingBoxDNSRealProxy   string
+	CoreDNSFakeIP         string
+	CoreDNSRealDirect     string
+	CoreDNSRealProxy      string
 	PoolController        string
 	TProxyPort            int
 	Mark                  string
@@ -248,46 +246,53 @@ func (c Config) ProviderByName(name string) (Provider, bool) {
 	return Provider{}, false
 }
 
+type XrayOptions struct {
+	Encryption, SpiderX, MLDSA, ECH, Pin, VerifyName string
+	Mode, Authority, Host, Path, Extra, FinalMask    string
+}
+
 type Outbound struct {
-	Enabled              bool
-	Tag                  string
-	Label                string
-	Type                 string
-	Server               string
-	Port                 int
-	UUID                 string
-	Flow                 string
-	TLS                  bool
-	ServerName           string
-	Reality              bool
-	RealityPublicKey     string
-	RealityShortID       string
-	ALPN                 []string
-	TLSMinVersion        string
-	TLSMaxVersion        string
-	TLSCipherSuites      []string
-	ECH                  bool
-	ECHConfig            []string
-	ECHConfigPath        string
-	UTLSFingerprint      string
-	Transport            string
-	PacketEncoding       string
-	GRPCServiceName      string
-	HTTPHost             []string
-	HTTPUpgradeHost      string
-	HTTPPath             string
-	HTTPMethod           string
-	WSHost               string
-	WSPath               string
-	WSEarlyData          int
-	WSEarlyDataHeader    string
-	Password             string
-	Method               string
-	Insecure             bool
-	HysteriaObfsType     string
-	HysteriaObfsPassword string
-	HysteriaUpMbps       int
-	HysteriaDownMbps     int
+	Xray                                   XrayOptions
+	XrayProfile, ImportError, Subscription string
+	Enabled                                bool
+	Tag                                    string
+	Label                                  string
+	Type                                   string
+	Server                                 string
+	Port                                   int
+	UUID                                   string
+	Flow                                   string
+	TLS                                    bool
+	ServerName                             string
+	Reality                                bool
+	RealityPublicKey                       string
+	RealityShortID                         string
+	ALPN                                   []string
+	TLSMinVersion                          string
+	TLSMaxVersion                          string
+	TLSCipherSuites                        []string
+	ECH                                    bool
+	ECHConfig                              []string
+	ECHConfigPath                          string
+	UTLSFingerprint                        string
+	Transport                              string
+	PacketEncoding                         string
+	GRPCServiceName                        string
+	HTTPHost                               []string
+	HTTPUpgradeHost                        string
+	HTTPPath                               string
+	HTTPMethod                             string
+	WSHost                                 string
+	WSPath                                 string
+	WSEarlyData                            int
+	WSEarlyDataHeader                      string
+	Password                               string
+	Method                                 string
+	Insecure                               bool
+	HysteriaObfsType                       string
+	HysteriaObfsPassword                   string
+	HysteriaUpMbps                         int
+	HysteriaDownMbps                       int
 }
 
 type OutboundPool struct {
@@ -353,11 +358,9 @@ func Defaults() Config {
 			DNSUpstreamPath:       "/dns-query",
 			ManageDNSMasq:         true,
 			FilterAAAAForFakeIP:   true,
-			SingBoxBin:            "/usr/libexec/zakop/sing-box",
-			SingBoxDNS:            "127.0.0.1:15353",
-			SingBoxDNSFakeIP:      "127.0.0.1:15353",
-			SingBoxDNSRealDirect:  "127.0.0.1:15354",
-			SingBoxDNSRealProxy:   "127.0.0.1:15355",
+			CoreDNSFakeIP:         "127.0.0.1:15353",
+			CoreDNSRealDirect:     "127.0.0.1:15354",
+			CoreDNSRealProxy:      "127.0.0.1:15355",
 			PoolController:        "127.0.0.1:19090",
 			TProxyPort:            16001,
 			Mark:                  "0x101",
@@ -591,16 +594,16 @@ func (m Main) DNSUpstream() DNSUpstream {
 	return u
 }
 
-func (m Main) SingBoxDNSFakeIPAddr() string {
-	return firstNonEmpty(strings.TrimSpace(m.SingBoxDNSFakeIP), strings.TrimSpace(m.SingBoxDNS), "127.0.0.1:15353")
+func (m Main) CoreDNSFakeIPAddr() string {
+	return firstNonEmpty(strings.TrimSpace(m.CoreDNSFakeIP), "127.0.0.1:15353")
 }
 
-func (m Main) SingBoxDNSRealDirectAddr() string {
-	return firstNonEmpty(strings.TrimSpace(m.SingBoxDNSRealDirect), "127.0.0.1:15354")
+func (m Main) CoreDNSRealDirectAddr() string {
+	return firstNonEmpty(strings.TrimSpace(m.CoreDNSRealDirect), "127.0.0.1:15354")
 }
 
-func (m Main) SingBoxDNSRealProxyAddr() string {
-	return firstNonEmpty(strings.TrimSpace(m.SingBoxDNSRealProxy), "127.0.0.1:15355")
+func (m Main) CoreDNSRealProxyAddr() string {
+	return firstNonEmpty(strings.TrimSpace(m.CoreDNSRealProxy), "127.0.0.1:15355")
 }
 
 func legacyDNSUpstream(m Main) DNSUpstream {
@@ -773,6 +776,8 @@ func assignFirstCustomOutbound(cfg *Config) {
 	}
 }
 
+// Xray validates individual profiles during conversion and can isolate a broken
+// one. Always validate the tag namespace, references and routing policy here.
 func (c Config) Validate() error {
 	if !c.Main.Enabled {
 		return nil
@@ -817,16 +822,13 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Main.Mark) == "" {
 		return fmt.Errorf("mark must not be empty")
 	}
-	if strings.TrimSpace(c.Main.SingBoxBin) == "" {
-		return fmt.Errorf("singbox_bin must not be empty")
-	}
 	if _, _, err := net.SplitHostPort(c.Main.DNSListen); err != nil {
 		return fmt.Errorf("invalid dns_listen %q: %w", c.Main.DNSListen, err)
 	}
 	dnsListeners := map[string]string{
-		"singbox_dns_fakeip":      c.Main.SingBoxDNSFakeIPAddr(),
-		"singbox_dns_real_direct": c.Main.SingBoxDNSRealDirectAddr(),
-		"singbox_dns_real_proxy":  c.Main.SingBoxDNSRealProxyAddr(),
+		"core_dns_fakeip":      c.Main.CoreDNSFakeIPAddr(),
+		"core_dns_real_direct": c.Main.CoreDNSRealDirectAddr(),
+		"core_dns_real_proxy":  c.Main.CoreDNSRealProxyAddr(),
 	}
 	seenDNSListeners := map[string]string{
 		c.Main.DNSListen: "dns_listen",
@@ -916,29 +918,6 @@ func (c Config) Validate() error {
 		}
 		seenOutboundTags[tag] = struct{}{}
 		customOutboundTags[tag] = struct{}{}
-		switch outbound.Type {
-		case "vless":
-			if err := requireOutboundFields(outbound, "server", "port", "uuid"); err != nil {
-				return err
-			}
-			if outbound.Reality && strings.TrimSpace(outbound.RealityPublicKey) == "" {
-				return fmt.Errorf("outbound %q reality_public_key is required when reality=1", outbound.Tag)
-			}
-		case "hysteria2":
-			if err := requireOutboundFields(outbound, "server", "port", "password"); err != nil {
-				return err
-			}
-		case "shadowsocks":
-			if err := requireOutboundFields(outbound, "server", "port", "method", "password"); err != nil {
-				return err
-			}
-		case "trojan":
-			if err := requireOutboundFields(outbound, "server", "port", "password"); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("outbound %q has unsupported type %q", outbound.Tag, outbound.Type)
-		}
 	}
 	for _, pool := range c.OutboundPools {
 		tag := strings.TrimSpace(pool.Tag)
@@ -1292,9 +1271,9 @@ func (c Config) validateRealDNSNoLoop(upstream DNSUpstream) error {
 
 	for name, addr := range map[string]string{
 		"dns_listen":               c.Main.DNSListen,
-		"singbox_dns_fakeip":       c.Main.SingBoxDNSFakeIPAddr(),
-		"singbox_dns_real_direct":  c.Main.SingBoxDNSRealDirectAddr(),
-		"singbox_dns_real_proxy":   c.Main.SingBoxDNSRealProxyAddr(),
+		"core_dns_fakeip":          c.Main.CoreDNSFakeIPAddr(),
+		"core_dns_real_direct":     c.Main.CoreDNSRealDirectAddr(),
+		"core_dns_real_proxy":      c.Main.CoreDNSRealProxyAddr(),
 		"dnsmasq loopback default": "127.0.0.1:53",
 	} {
 		addrHost, addrPortValue, err := net.SplitHostPort(addr)
@@ -1420,25 +1399,10 @@ func applyMain(m *Main, s section) {
 	if v, ok := s.options["filter_aaaa_for_fakeip"]; ok {
 		m.FilterAAAAForFakeIP = parseBool(v, m.FilterAAAAForFakeIP)
 	}
-	if v := s.options["singbox_bin"]; v != "" {
-		m.SingBoxBin = v
-	}
-	if v := s.options["singbox_dns"]; v != "" {
-		m.SingBoxDNS = v
-		if s.options["singbox_dns_fakeip"] == "" {
-			m.SingBoxDNSFakeIP = v
-		}
-	}
-	if v := s.options["singbox_dns_fakeip"]; v != "" {
-		m.SingBoxDNSFakeIP = v
-		m.SingBoxDNS = v
-	}
-	if v := s.options["singbox_dns_real_direct"]; v != "" {
-		m.SingBoxDNSRealDirect = v
-	}
-	if v := s.options["singbox_dns_real_proxy"]; v != "" {
-		m.SingBoxDNSRealProxy = v
-	}
+	// Prefer the current option. Keep pre-Xray installations readable in place.
+	m.CoreDNSFakeIP = firstNonEmpty(s.options["core_dns_fakeip"], s.options["singbox_dns_fakeip"], s.options["singbox_dns"], m.CoreDNSFakeIP)
+	m.CoreDNSRealDirect = firstNonEmpty(s.options["core_dns_real_direct"], s.options["singbox_dns_real_direct"], m.CoreDNSRealDirect)
+	m.CoreDNSRealProxy = firstNonEmpty(s.options["core_dns_real_proxy"], s.options["singbox_dns_real_proxy"], m.CoreDNSRealProxy)
 	if v := s.options["pool_controller"]; v != "" {
 		m.PoolController = strings.TrimSpace(v)
 	}
@@ -1783,23 +1747,78 @@ func domainProviderSuffixes(domains []string) []string {
 	return cleanDomainList(out)
 }
 
+// ParseOutbounds is for per-profile diagnostics only. A broken rule or
+// another malformed outbound must not hide all diagnostics in LuCI.
+func ParseOutbounds(data string) ([]Outbound, error) {
+	sections, err := parseSections(data)
+	if err != nil {
+		return nil, err
+	}
+	var out []Outbound
+	for _, s := range sections {
+		if s.typ == "outbound" {
+			o, _ := parseOutbound(s)
+			if o.Enabled {
+				out = append(out, o)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (o Outbound) ValidateFields() error {
+	switch o.Type {
+	case "vless":
+		if err := requireOutboundFields(o, "server", "port", "uuid"); err != nil {
+			return err
+		}
+		if o.Reality && strings.TrimSpace(o.RealityPublicKey) == "" {
+			return fmt.Errorf("outbound %q reality_public_key is required when reality=1", o.Tag)
+		}
+		return nil
+	case "hysteria2", "trojan":
+		return requireOutboundFields(o, "server", "port", "password")
+	case "shadowsocks":
+		return requireOutboundFields(o, "server", "port", "method", "password")
+	default:
+		return fmt.Errorf("outbound %q has unsupported type %q", o.Tag, o.Type)
+	}
+}
+
 func parseOutbound(s section) (Outbound, []string) {
 	outbound := Outbound{
-		Enabled:              true,
-		Tag:                  strings.TrimSpace(firstNonEmpty(s.options["tag"], s.name)),
-		Label:                strings.TrimSpace(firstNonEmpty(s.options["label"], s.options["name"], s.options["tag"], s.name)),
-		Type:                 strings.TrimSpace(firstNonEmpty(s.options["type"], "vless")),
-		Server:               strings.TrimSpace(firstNonEmpty(s.options["server"], s.options["address"])),
-		UUID:                 strings.TrimSpace(s.options["uuid"]),
-		Flow:                 strings.TrimSpace(firstNonEmpty(s.options["flow"], s.options["vless_flow"])),
-		ServerName:           strings.TrimSpace(firstNonEmpty(s.options["server_name"], s.options["tls_sni"])),
-		RealityPublicKey:     strings.TrimSpace(firstNonEmpty(s.options["reality_public_key"], s.options["tls_reality_public_key"])),
-		RealityShortID:       strings.TrimSpace(firstNonEmpty(s.options["reality_short_id"], s.options["tls_reality_short_id"])),
-		TLSMinVersion:        strings.TrimSpace(s.options["tls_min_version"]),
-		TLSMaxVersion:        strings.TrimSpace(s.options["tls_max_version"]),
-		ECHConfigPath:        strings.TrimSpace(firstNonEmpty(s.options["ech_config_path"], s.options["tls_ech_config_path"])),
-		UTLSFingerprint:      strings.TrimSpace(firstNonEmpty(s.options["utls_fingerprint"], s.options["tls_utls"])),
-		Transport:            strings.TrimSpace(s.options["transport"]),
+		Enabled:          true,
+		Tag:              strings.TrimSpace(firstNonEmpty(s.options["tag"], s.name)),
+		Label:            strings.TrimSpace(firstNonEmpty(s.options["label"], s.options["name"], s.options["tag"], s.name)),
+		Type:             strings.TrimSpace(firstNonEmpty(s.options["type"], "vless")),
+		Server:           strings.TrimSpace(firstNonEmpty(s.options["server"], s.options["address"])),
+		UUID:             strings.TrimSpace(s.options["uuid"]),
+		Flow:             strings.TrimSpace(firstNonEmpty(s.options["flow"], s.options["vless_flow"])),
+		ServerName:       strings.TrimSpace(firstNonEmpty(s.options["server_name"], s.options["tls_sni"])),
+		RealityPublicKey: strings.TrimSpace(firstNonEmpty(s.options["reality_public_key"], s.options["tls_reality_public_key"])),
+		RealityShortID:   strings.TrimSpace(firstNonEmpty(s.options["reality_short_id"], s.options["tls_reality_short_id"])),
+		TLSMinVersion:    strings.TrimSpace(s.options["tls_min_version"]),
+		TLSMaxVersion:    strings.TrimSpace(s.options["tls_max_version"]),
+		ECHConfigPath:    strings.TrimSpace(firstNonEmpty(s.options["ech_config_path"], s.options["tls_ech_config_path"])),
+		UTLSFingerprint:  strings.TrimSpace(firstNonEmpty(s.options["utls_fingerprint"], s.options["tls_utls"])),
+		Transport:        strings.TrimSpace(s.options["transport"]),
+		XrayProfile:      s.options["xray_profile"],
+		Subscription:     s.options["subscription"],
+		ImportError:      s.options["import_error"],
+		Xray: XrayOptions{
+			Encryption: s.options["xray_encryption"],
+			SpiderX:    s.options["reality_spider_x"],
+			MLDSA:      s.options["reality_mldsa"],
+			ECH:        s.options["xray_ech"],
+			Pin:        s.options["xray_pin"],
+			VerifyName: s.options["xray_verify_name"],
+			Mode:       s.options["xray_mode"],
+			Authority:  s.options["grpc_authority"],
+			Host:       s.options["xhttp_host"],
+			Path:       s.options["xhttp_path"],
+			Extra:      s.options["xhttp_extra"],
+			FinalMask:  s.options["xray_finalmask"],
+		},
 		PacketEncoding:       strings.TrimSpace(s.options["packet_encoding"]),
 		GRPCServiceName:      strings.TrimSpace(firstNonEmpty(s.options["grpc_service_name"], s.options["grpc_servicename"])),
 		HTTPUpgradeHost:      strings.TrimSpace(s.options["httpupgrade_host"]),
@@ -2325,13 +2344,15 @@ func stripComment(s string) string {
 		}
 		switch {
 		case quote != 0:
-			if r == '\\' {
+			if r == '\\' && quote != '\'' {
 				escaped = true
 				continue
 			}
 			if r == quote {
 				quote = 0
 			}
+		case r == '\\':
+			escaped = true
 		case r == '\'' || r == '"':
 			quote = r
 		case r == '#':
@@ -2365,7 +2386,7 @@ func splitUCIFields(s string) ([]string, error) {
 		}
 		switch {
 		case quote != 0:
-			if r == '\\' {
+			if r == '\\' && quote != '\'' {
 				escaped = true
 				inField = true
 				continue
@@ -2376,6 +2397,8 @@ func splitUCIFields(s string) ([]string, error) {
 			}
 			b.WriteRune(r)
 			inField = true
+		case r == '\\':
+			escaped = true
 		case r == '\'' || r == '"':
 			quote = r
 			inField = true

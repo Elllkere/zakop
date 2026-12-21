@@ -12,45 +12,44 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/elllkere/zakop/internal/config"
 	"github.com/elllkere/zakop/internal/dnsproxy"
 	"github.com/elllkere/zakop/internal/importer"
 	"github.com/elllkere/zakop/internal/nft"
-	"github.com/elllkere/zakop/internal/outboundpool"
 	"github.com/elllkere/zakop/internal/provider"
-	"github.com/elllkere/zakop/internal/singbox"
 	"github.com/elllkere/zakop/internal/status"
 	"github.com/elllkere/zakop/internal/tproxy"
+	"github.com/elllkere/zakop/internal/xray"
 )
 
 const (
 	defaultOutDir = "/tmp/zakop"
 	nftFileName   = "zakop.nft"
-	sbFileName    = "sing-box.json"
 )
 
+const runtimeCore = "xray"
+
+var xrayBin = "/usr/libexec/zakop/xray"
 var version = "dev"
-var singBoxLogPath = "/tmp/zakop/sing-box.log"
+var coreLogPath = "/tmp/zakop/xray.log"
 
 type options struct {
 	configPath        string
 	outDir            string
 	skipRuntimeChecks bool
-	skipSingBoxCheck  bool
 }
 
 type readyOptions struct {
-	configPath string
-	timeout    time.Duration
+	configPath  string
+	timeout     time.Duration
+	dnsmasqPort int
 }
 
 type importOptions struct {
@@ -116,6 +115,9 @@ func run(args []string) error {
 	}
 
 	switch args[0] {
+	case "core":
+		fmt.Println(runtimeCore)
+		return nil
 	case "version":
 		fmt.Printf("zakopd %s\n", version)
 		return nil
@@ -162,6 +164,12 @@ func run(args []string) error {
 			return err
 		}
 		return commandReady(opts)
+	case "xray-compile":
+		return commandXrayCompile(args[1:])
+	case "xray-dns":
+		return commandXrayDNS(args[1:])
+	case "xray-preview":
+		return commandXrayPreview(args[1:])
 	case "import-uri":
 		opts, err := parseImportOptions(args[1:])
 		if err != nil {
@@ -187,6 +195,22 @@ func run(args []string) error {
 		}
 		return commandDownload(opts)
 	case "outbounds":
+		if len(args) == 2 && args[1] == "compatibility" {
+			data, err := os.ReadFile(config.DefaultPath)
+			if err != nil {
+				return err
+			}
+			nodes, err := config.ParseOutbounds(string(data))
+			if err != nil {
+				return err
+			}
+			// A broken rule must not prevent diagnostics or editing.
+			cfg, err := config.Parse(string(data))
+			if err != nil {
+				cfg = config.Config{}
+			}
+			return json.NewEncoder(os.Stdout).Encode(xray.Compatibility(nodes, cfg))
+		}
 		opts, err := parseOutboundLatencyOptions(args[1:])
 		if err != nil {
 			return err
@@ -230,6 +254,7 @@ func parseReadyOptions(args []string) (readyOptions, error) {
 	}
 	fs.StringVar(&opts.configPath, "config", opts.configPath, "path to UCI config")
 	fs.DurationVar(&opts.timeout, "timeout", opts.timeout, "maximum time to wait for end-to-end DNS readiness")
+	fs.IntVar(&opts.dnsmasqPort, "dnsmasq-port", 0, "probe dnsmasq on the specified loopback port after reload")
 	if err := fs.Parse(args); err != nil {
 		return readyOptions{}, err
 	}
@@ -238,6 +263,9 @@ func parseReadyOptions(args []string) (readyOptions, error) {
 	}
 	if opts.timeout <= 0 {
 		return readyOptions{}, fmt.Errorf("ready timeout must be positive")
+	}
+	if opts.dnsmasqPort < 0 || opts.dnsmasqPort > 65535 {
+		return readyOptions{}, fmt.Errorf("invalid dnsmasq port")
 	}
 	return opts, nil
 }
@@ -278,7 +306,6 @@ func parseOptions(command string, args []string, checkFlags bool) (options, erro
 	fs.StringVar(&opts.outDir, "out-dir", opts.outDir, "runtime output directory")
 	if checkFlags {
 		fs.BoolVar(&opts.skipRuntimeChecks, "skip-runtime-checks", false, "skip nft command validation")
-		fs.BoolVar(&opts.skipSingBoxCheck, "skip-singbox-check", false, "skip sing-box binary validation")
 	}
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
@@ -348,7 +375,7 @@ func parseProviderOptions(args []string) (providerOptions, error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: zakopd <version|check|compile|apply|status|debug|run|ready|import-uri|subscriptions|providers|download|outbounds|logs"+buildUsage+"> [options]")
+	fmt.Fprintln(os.Stderr, "usage: zakopd <version|core|check|compile|apply|status|debug|run|ready|xray-preview|xray-compile|xray-dns|import-uri|subscriptions|providers|download|outbounds|logs"+buildUsage+"> [options]")
 }
 
 func commandCheck(opts options) error {
@@ -362,7 +389,13 @@ func commandCheck(opts options) error {
 		return nil
 	}
 
-	_, _, sbPath, err := compile(opts)
+	dir, err := os.MkdirTemp("", "zakop-check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	opts.outDir = dir
+	_, _, corePath, err := compile(opts)
 	if err != nil {
 		return err
 	}
@@ -374,13 +407,8 @@ func commandCheck(opts options) error {
 			return fmt.Errorf("nft validation failed: %w", err)
 		}
 	}
-	if !opts.skipSingBoxCheck {
-		if !singbox.BinaryExists(cfg.Main.SingBoxBin) {
-			return fmt.Errorf("sing-box binary is missing or not executable: %s", cfg.Main.SingBoxBin)
-		}
-		if err := singbox.CheckBinary(cfg.Main.SingBoxBin, sbPath); err != nil {
-			return err
-		}
+	if err := checkXray(xrayBin, corePath); err != nil {
+		return err
 	}
 	fmt.Println("config ok")
 	return nil
@@ -397,7 +425,8 @@ func commandApply(opts options) error {
 		fmt.Println("zakop is disabled; nft table and routing removed")
 		return nil
 	}
-	cfg, nftPath, _, err := compile(opts)
+	nftPath := nftPath(opts)
+	err = xrayRuntime(cfg, opts, true)
 	if err != nil {
 		return err
 	}
@@ -423,18 +452,22 @@ func commandApply(opts options) error {
 	return nil
 }
 
+func printStatus(cfg config.Config) {
+	fmt.Println(status.Summary(cfg, xrayBin))
+}
+
 func commandStatus(opts options) error {
 	cfg, err := config.LoadFile(opts.configPath)
 	if err != nil {
 		return err
 	}
-	fmt.Println(status.Summary(cfg))
+	printStatus(cfg)
 	return nil
 }
 
 func commandLogs(args []string) error {
-	if len(args) == 0 || args[0] != "sing-box" {
-		return fmt.Errorf("usage: zakopd logs sing-box [clear]")
+	if len(args) == 0 || args[0] != runtimeCore {
+		return fmt.Errorf("usage: zakopd logs %s [clear]", runtimeCore)
 	}
 	if len(args) > 2 {
 		return fmt.Errorf("unexpected argument %q", args[2])
@@ -443,17 +476,17 @@ func commandLogs(args []string) error {
 		if args[1] != "clear" {
 			return fmt.Errorf("unexpected argument %q", args[1])
 		}
-		if err := os.MkdirAll(filepath.Dir(singBoxLogPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(coreLogPath), 0755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(singBoxLogPath, nil, 0644); err != nil {
+		if err := os.WriteFile(coreLogPath, nil, 0644); err != nil {
 			return err
 		}
-		fmt.Println("sing-box log cleared")
+		fmt.Println(runtimeCore + " log cleared")
 		return nil
 	}
 
-	data, err := readFileTail(singBoxLogPath, 128<<10)
+	data, err := readFileTail(coreLogPath, 128<<10)
 	if err != nil {
 		return err
 	}
@@ -499,42 +532,7 @@ func readFileTail(path string, maxBytes int64) ([]byte, error) {
 }
 
 func commandRun(opts options) error {
-	cfg, err := config.LoadFile(opts.configPath)
-	if err != nil {
-		return err
-	}
-	if !cfg.Main.Enabled {
-		fmt.Println("zakop is disabled")
-		return nil
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if len(cfg.OutboundPools) == 0 {
-		return dnsproxy.New(cfg).Run(ctx)
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errCh := make(chan error, 2)
-	go func() {
-		errCh <- dnsproxy.New(cfg).Run(runCtx)
-	}()
-	go func() {
-		manager := outboundpool.New(cfg, func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, format+"\n", args...)
-		})
-		errCh <- manager.Run(runCtx)
-	}()
-
-	firstErr := <-errCh
-	cancel()
-	secondErr := <-errCh
-	if firstErr != nil {
-		return firstErr
-	}
-	return secondErr
+	return commandXrayDNS([]string{"-config", opts.configPath, "-xray-bin", xrayBin})
 }
 
 func commandReady(opts readyOptions) error {
@@ -548,11 +546,20 @@ func commandReady(opts readyOptions) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), opts.timeout)
 	defer cancel()
-	if err := dnsproxy.WaitReady(ctx, cfg.Main.DNSListen); err != nil {
+	address := cfg.Main.DNSListen
+	if opts.dnsmasqPort != 0 {
+		address = net.JoinHostPort("127.0.0.1", strconv.Itoa(opts.dnsmasqPort))
+	}
+	if err := dnsproxy.WaitReady(ctx, address); err != nil {
 		return err
 	}
 	fmt.Println("DNS ready")
 	return nil
+}
+
+func parseRuntimeLinks(text string) ([]importer.Node, string, error) {
+	nodes, warning, err := xray.ParseSubscription(text)
+	return nodes, xray.ImportReport(nodes, warning), err
 }
 
 func commandImportURI(opts importOptions) error {
@@ -560,9 +567,12 @@ func commandImportURI(opts importOptions) error {
 	if err != nil {
 		return err
 	}
-	nodes, err := importer.ParseLinks(string(data))
+	nodes, warning, err := parseRuntimeLinks(string(data))
 	if err != nil {
 		return err
+	}
+	if warning != "" {
+		fmt.Fprintln(os.Stderr, warning)
 	}
 	count, err := importer.ApplyNodes(nodes, importer.ApplyOptions{
 		ConfigPath: opts.configPath,
@@ -587,13 +597,12 @@ func commandSubscriptionsUpdate(opts subscriptionOptions) error {
 			continue
 		}
 		matched++
-		body, err := fetchSubscription(cfg, sub)
+		nodes, warning, err := subscriptionNodes(cfg, sub)
 		if err != nil {
 			return fmt.Errorf("subscription %s: %w", sub.Name, err)
 		}
-		nodes, err := importer.ParseLinks(string(body))
-		if err != nil {
-			return fmt.Errorf("subscription %s: %w", sub.Name, err)
+		if warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
 		}
 		count, err := importer.ApplyNodes(nodes, importer.ApplyOptions{
 			ConfigPath:   opts.configPath,
@@ -681,12 +690,13 @@ func commandDebug(opts options) error {
 	}
 	fmt.Println("=== generated files ===")
 	printPath("nft", nftPath(opts))
-	printPath("sing-box", singBoxPath(opts))
+	printPath("xray", filepath.Join(opts.outDir, "xray.json"))
+	printPath("routing", filepath.Join(opts.outDir, "routing.lua"))
 	fmt.Println("=== lan scope ===")
 	fmt.Printf("lan_subnets4: %s\n", debugList(cfg.Main.LANSubnets))
 	fmt.Printf("lan_ifaces: %s\n", debugList(cfg.Main.LANIfaces))
 	fmt.Println("=== zakopd status ===")
-	fmt.Println(status.Summary(cfg))
+	printStatus(cfg)
 	fmt.Println("=== nft table ===")
 	printCommand("nft", "list", "table", "inet", "zakop")
 	fmt.Println("=== ip rules ===")
@@ -694,7 +704,7 @@ func commandDebug(opts options) error {
 	fmt.Println("=== ip route table ===")
 	printCommand("ip", "-4", "route", "show", "table", strconv.Itoa(cfg.Main.Table))
 	fmt.Println("=== processes ===")
-	printCommand("sh", "-c", "ps w | grep -E 'zakopd|sing-box' | grep -v grep")
+	printCommand("sh", "-c", "ps w | grep -E 'zakopd|xray' | grep -v grep")
 	fmt.Println("=== listeners ===")
 	if _, err := exec.LookPath("ss"); err == nil {
 		printCommand("sh", "-c", "ss -lnp | grep -E '5353|15353|15354|15355|16001' || true")
@@ -719,13 +729,10 @@ func printDNSSummary(cfg config.Config) {
 	if upstream.Protocol == "https" {
 		fmt.Printf("real_dns_path: %s\n", upstream.Path)
 	}
-	fmt.Printf("dns_server fakeip: listener=%s tag=fakeip\n", cfg.Main.SingBoxDNSFakeIPAddr())
-	fmt.Printf("dns_server real-direct: listener=%s tag=real-direct dial=direct\n", cfg.Main.SingBoxDNSRealDirectAddr())
-	realProxyDial := singbox.DNSProxyOutbound(cfg)
-	if realProxyDial == config.BuiltinDirectOutbound {
-		realProxyDial = "direct"
-	}
-	fmt.Printf("dns_server real-proxy: listener=%s tag=real-proxy dial=%s\n", cfg.Main.SingBoxDNSRealProxyAddr(), realProxyDial)
+	fmt.Printf("dns_server fakeip: listener=%s tag=fakeip\n", cfg.Main.CoreDNSFakeIPAddr())
+	fmt.Printf("dns_server real-direct: listener=%s tag=real-direct dial=direct\n", cfg.Main.CoreDNSRealDirectAddr())
+	realProxyDial := xray.DNSProxyOutbound(cfg)
+	fmt.Printf("dns_server real-proxy: listener=%s tag=real-proxy dial=%s\n", cfg.Main.CoreDNSRealProxyAddr(), realProxyDial)
 }
 
 func debugList(values []string) string {
@@ -735,12 +742,73 @@ func debugList(values []string) string {
 	return strings.Join(values, ",")
 }
 
-func fetchSubscription(cfg config.Config, sub config.Subscription) ([]byte, error) {
+func subscriptionNodes(cfg config.Config, sub config.Subscription) ([]importer.Node, string, error) {
+	body, err := fetchSubscription(cfg, sub, "zakop/1")
+	if err != nil {
+		return nil, "", err
+	}
+	nodes, warning, err := xray.ParseSubscription(string(body))
+	if err != nil {
+		return nil, "", err
+	}
+	var placeholders []int
+	for i, n := range nodes {
+		if importer.NumericServer(n.Outbound.Server) {
+			placeholders = append(placeholders, i)
+		}
+	}
+	if len(placeholders) > 0 {
+		data, e := fetchSubscription(cfg, sub, "Happ/2.0")
+		var groups []importer.Node
+		if e == nil {
+			extra, _, _ := xray.ParseSubscription(string(data))
+			for _, n := range extra {
+				if n.Outbound.Type == "balancer" {
+					groups = append(groups, n)
+				}
+			}
+		}
+		existing := map[string]bool{}
+		for _, o := range cfg.Outbounds {
+			if o.Subscription == sub.Name && o.Type == "balancer" {
+				existing[o.Label] = true
+			}
+		}
+		if len(groups) == 0 {
+			warning = strings.TrimSpace(warning + " Happ/2.0: no balancer JSON, numeric placeholders blocked")
+		}
+		for _, i := range placeholders {
+			index := -1
+			for j, g := range groups {
+				if g.Outbound.Label == nodes[i].Outbound.Label {
+					index = j
+					break
+				}
+			}
+			if index < 0 && len(placeholders) == 1 && len(groups) == 1 {
+				index = 0
+			}
+			if index < 0 {
+				if existing[nodes[i].Outbound.Label] {
+					return nil, "", fmt.Errorf("Happ/2.0 did not return the existing balancer, keeping previous subscription")
+				}
+				continue
+			}
+			groups[index].Outbound.Label = nodes[i].Outbound.Label
+			nodes[i] = groups[index]
+			groups = append(groups[:index], groups[index+1:]...)
+		}
+		nodes = append(nodes, groups...)
+	}
+	return nodes, xray.ImportReport(nodes, warning), nil
+}
+
+func fetchSubscription(cfg config.Config, sub config.Subscription, agent string) ([]byte, error) {
 	switch sub.UpdateVia {
 	case "", "direct":
-		return fetchURLWithCurl(sub.URL, "")
+		return fetchWithAgent(sub.URL, "", agent)
 	case "proxy":
-		return fetchURLViaProxy(cfg, sub.URL, sub.UpdateOutbound)
+		return withTemporaryProxy(cfg, sub.UpdateOutbound, func(proxy string) ([]byte, error) { return fetchWithAgent(sub.URL, proxy, agent) })
 	default:
 		return nil, fmt.Errorf("unsupported update_via %q", sub.UpdateVia)
 	}
@@ -799,6 +867,18 @@ type outboundLatencyItem struct {
 	outbound config.Outbound
 }
 
+// Check the saved profiles with the same converter as startup. Never send
+// the generated settings (including credentials) to the browser.
+func outboundProblems(nodes []config.Outbound) map[string]string {
+	problems := make(map[string]string)
+	for _, o := range nodes {
+		if err := xray.ValidateProfile(o); err != nil {
+			problems[o.Tag] = err.Error()
+		}
+	}
+	return problems
+}
+
 func commandOutboundsLatency(opts outboundLatencyOptions) error {
 	cfg, err := loadConfigForManagement(opts.configPath)
 	if err != nil {
@@ -807,8 +887,8 @@ func commandOutboundsLatency(opts outboundLatencyOptions) error {
 	if err := requireCommand("curl"); err != nil {
 		return err
 	}
-	if !singbox.BinaryExists(cfg.Main.SingBoxBin) {
-		return fmt.Errorf("sing-box binary is missing or not executable: %s", cfg.Main.SingBoxBin)
+	if _, err := exec.LookPath(xrayBin); err != nil {
+		return err
 	}
 
 	items := make([]outboundLatencyItem, 0, len(cfg.EnabledCustomOutbounds()))
@@ -837,17 +917,38 @@ func commandOutboundsLatency(opts outboundLatencyOptions) error {
 		progressResults = append(progressResults, result)
 		_ = json.NewEncoder(os.Stdout).Encode(outboundLatencyReport{Target: latencyTestURL, Results: progressResults})
 	}
+	problems := outboundProblems(cfg.EnabledCustomOutbounds())
+	compatible := items[:0]
+	for _, item := range items {
+		o := item.outbound
+		if reason := problems[o.Tag]; reason != "" {
+			result := outboundLatencyResult{Tag: o.Tag, Label: o.Label, Server: o.Server, Error: reason}
+			results = append(results, result)
+			onResult(result)
+		} else {
+			compatible = append(compatible, item)
+		}
+	}
+	items = compatible
 	const batchSize = 32
-	for start := 0; start < len(items); start += batchSize {
+	for start := 0; start < len(items); {
 		end := start + batchSize
 		if end > len(items) {
 			end = len(items)
 		}
-		batchResults, err := testOutboundLatencyBatch(cfg, items[start:end], onResult)
+		// A native balancer has its own probe policy and may expand into many servers.
+		for i := start; i < end; i++ {
+			if items[i].outbound.Type == "balancer" {
+				end = max(start+1, i)
+				break
+			}
+		}
+		batchResults, err := testOutboundLatencyBatch(items[start:end], onResult)
 		if err != nil {
 			return err
 		}
 		results = append(results, batchResults...)
+		start = end
 	}
 
 	sort.SliceStable(results, func(i, j int) bool {
@@ -866,48 +967,20 @@ func commandOutboundsLatency(opts outboundLatencyOptions) error {
 	})
 }
 
-func testOutboundLatencyBatch(cfg config.Config, items []outboundLatencyItem, onResult func(outboundLatencyResult)) ([]outboundLatencyResult, error) {
-	controllerPort, err := freeLocalPort()
-	if err != nil {
-		return nil, err
+func testOutboundLatencyBatch(items []outboundLatencyItem, onResult func(outboundLatencyResult)) ([]outboundLatencyResult, error) {
+	nodes := make([]config.Outbound, len(items))
+	for i, item := range items {
+		nodes[i] = item.outbound
 	}
-	outboundTags := make([]string, 0, len(items))
-	for _, item := range items {
-		outboundTags = append(outboundTags, item.outbound.Tag)
-	}
+	var results []outboundLatencyResult
+	err := withXrayClients(nodes, func(proxies []string) error {
+		results = measureLatency(items, onResult, func(i int) (int64, error) { return xrayDelay(proxies[i], latencyTestURL) })
+		return nil
+	})
+	return results, err
+}
 
-	proxyJSON, err := singbox.GenerateLatencyClient(cfg, outboundTags, controllerPort)
-	if err != nil {
-		return nil, err
-	}
-	dir, err := os.MkdirTemp("", "zakop-latency-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "sing-box.json")
-	if err := os.WriteFile(path, append(proxyJSON, '\n'), 0600); err != nil {
-		return nil, err
-	}
-	if err := singbox.CheckBinary(cfg.Main.SingBoxBin, path); err != nil {
-		return nil, err
-	}
-
-	var stderr bytes.Buffer
-	cmd := exec.Command(cfg.Main.SingBoxBin, "run", "-c", path)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
-	if err := waitForPort(controllerPort, 5*time.Second); err != nil {
-		return nil, fmt.Errorf("temporary sing-box Clash API did not start: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-
+func measureLatency(items []outboundLatencyItem, onResult func(outboundLatencyResult), delay func(int) (int64, error)) []outboundLatencyResult {
 	results := make([]outboundLatencyResult, len(items))
 	for i, item := range items {
 		results[i] = outboundLatencyResult{
@@ -917,19 +990,19 @@ func testOutboundLatencyBatch(cfg config.Config, items []outboundLatencyItem, on
 		}
 	}
 
-	// Keep one temporary sing-box per batch and at most four active nodes.
+	// Keep one temporary core per batch and at most four active nodes.
 	// Warm and measure each node together so slow nodes do not hold up results.
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
-	for i, item := range items {
+	for i := range items {
 		wg.Add(1)
-		go func(index int, item outboundLatencyItem) {
+		go func(index int) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			_, err := queryOutboundDelay(controllerPort, item.outbound.Tag)
+			_, err := delay(index)
 			if err == nil {
-				results[index].LatencyMS, err = queryOutboundDelay(controllerPort, item.outbound.Tag)
+				results[index].LatencyMS, err = delay(index)
 			}
 			if err != nil {
 				results[index].Error = outboundLatencyError(err)
@@ -939,47 +1012,10 @@ func testOutboundLatencyBatch(cfg config.Config, items []outboundLatencyItem, on
 			if onResult != nil {
 				onResult(results[index])
 			}
-		}(i, item)
+		}(i)
 	}
 	wg.Wait()
-	return results, nil
-}
-
-func queryOutboundDelay(controllerPort int, outboundTag string) (int64, error) {
-	endpoint := fmt.Sprintf(
-		"http://127.0.0.1:%d/proxies/%s/delay?url=%s&timeout=10000",
-		controllerPort,
-		url.PathEscape(outboundTag),
-		url.QueryEscape(latencyTestURL),
-	)
-	out, err := command("curl",
-		"-fsS",
-		"--noproxy", "*",
-		"--connect-timeout", "2",
-		"--max-time", "12",
-		endpoint,
-	).CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(out))
-		if message == "" {
-			message = err.Error()
-		}
-		return 0, errors.New(message)
-	}
-	return parseOutboundDelay(out)
-}
-
-func parseOutboundDelay(raw []byte) (int64, error) {
-	var response struct {
-		Delay int64 `json:"delay"`
-	}
-	if err := json.Unmarshal(raw, &response); err != nil {
-		return 0, fmt.Errorf("invalid sing-box URLTest response: %w", err)
-	}
-	if response.Delay < 1 {
-		return 0, fmt.Errorf("invalid sing-box URLTest delay %d", response.Delay)
-	}
-	return response.Delay, nil
+	return results
 }
 
 func outboundLatencyError(err error) string {
@@ -1039,45 +1075,12 @@ func withTemporaryProxyDo(cfg config.Config, updateOutbound string, fn func(prox
 }
 
 func withTemporaryProxyCandidate(cfg config.Config, updateOutbound string, fn func(proxy string) error) error {
-	if !singbox.BinaryExists(cfg.Main.SingBoxBin) {
-		return fmt.Errorf("sing-box binary is missing or not executable: %s", cfg.Main.SingBoxBin)
+	for _, node := range cfg.EnabledCustomOutbounds() {
+		if node.Tag == updateOutbound {
+			return withXrayClients([]config.Outbound{node}, func(urls []string) error { return fn(urls[0]) })
+		}
 	}
-	port, err := freeLocalPort()
-	if err != nil {
-		return err
-	}
-	proxyJSON, err := singbox.GenerateProxyClient(cfg, updateOutbound, port)
-	if err != nil {
-		return err
-	}
-	dir, err := os.MkdirTemp("", "zakop-subscription-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "sing-box.json")
-	if err := os.WriteFile(path, append(proxyJSON, '\n'), 0600); err != nil {
-		return err
-	}
-	if err := singbox.CheckBinary(cfg.Main.SingBoxBin, path); err != nil {
-		return err
-	}
-
-	var stderr bytes.Buffer
-	cmd := exec.Command(cfg.Main.SingBoxBin, "run", "-c", path)
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
-	if err := waitForPort(port, 5*time.Second); err != nil {
-		return fmt.Errorf("temporary sing-box did not start: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-
-	return fn(fmt.Sprintf("http://127.0.0.1:%d", port))
+	return fmt.Errorf("missing Xray outbound %q", updateOutbound)
 }
 
 func runProviderScript(p config.Provider, proxy string) ([]byte, error) {
@@ -1203,6 +1206,9 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func fetchURLWithCurl(rawURL string, proxy string) ([]byte, error) {
+	return fetchWithAgent(rawURL, proxy, "zakop/1")
+}
+func fetchWithAgent(rawURL, proxy, agent string) ([]byte, error) {
 	if err := requireCommand("curl"); err != nil {
 		return nil, err
 	}
@@ -1215,19 +1221,19 @@ func fetchURLWithCurl(rawURL string, proxy string) ([]byte, error) {
 	const maxBody = 16 << 20
 	outPath := filepath.Join(dir, "subscription.txt")
 	args := []string{
-		"-fsSL",
+		"--disable", "--globoff", "--proto", "=http,https", "-fsSL",
 		"--connect-timeout", "15",
 		"--max-time", "60",
 		"--max-filesize", strconv.Itoa(maxBody),
-		"--user-agent", "zakop/1",
+		"--user-agent", agent,
 		"--output", outPath,
 	}
 	if proxy != "" {
-		args = append(args, "--proxy", proxy)
+		args = append(args, "--noproxy", "", "--proxy", proxy)
 	} else {
 		args = append(args, "--noproxy", "*")
 	}
-	args = append(args, rawURL)
+	args = append(args, "--url", rawURL)
 
 	out, err := command("curl", args...).CombinedOutput()
 	if err != nil {
@@ -1264,7 +1270,7 @@ func downloadURLToFile(rawURL string, outputPath string, proxy string) error {
 		"--output", tmp,
 	}
 	if proxy != "" {
-		args = append(args, "--proxy", proxy)
+		args = append(args, "--noproxy", "", "--proxy", proxy)
 	} else {
 		args = append(args, "--noproxy", "*")
 	}
@@ -1321,62 +1327,25 @@ func loadConfigForManagement(path string) (config.Config, error) {
 	return config.Parse(string(data))
 }
 
+func compileNFT(cfg config.Config) (string, error) {
+	cidrs, err := provider.LoadRuleCIDRs(cfg)
+	if err != nil {
+		return "", err
+	}
+	return nft.Generate(nft.Input{Config: cfg, RuleCIDRs: cidrs})
+}
+
 func compile(opts options) (config.Config, string, string, error) {
 	cfg, err := config.LoadFile(opts.configPath)
 	if err != nil {
 		return config.Config{}, "", "", err
 	}
-	cidrs, err := provider.LoadRuleCIDRs(cfg)
-	if err != nil {
-		return config.Config{}, "", "", err
-	}
-	nftText, err := nft.Generate(nft.Input{Config: cfg, RuleCIDRs: cidrs})
-	if err != nil {
-		return config.Config{}, "", "", err
-	}
-	sbJSON, err := singbox.Generate(cfg)
-	if err != nil {
-		return config.Config{}, "", "", err
-	}
-	if err := validateGeneratedSingBox(sbJSON); err != nil {
-		return config.Config{}, "", "", err
-	}
-	if err := os.MkdirAll(opts.outDir, 0755); err != nil {
-		return config.Config{}, "", "", err
-	}
-	nftPath := nftPath(opts)
-	sbPath := singBoxPath(opts)
-	if err := os.WriteFile(nftPath, []byte(nftText), 0644); err != nil {
-		return config.Config{}, "", "", err
-	}
-	if err := os.WriteFile(sbPath, append(sbJSON, '\n'), 0644); err != nil {
-		return config.Config{}, "", "", err
-	}
-	return cfg, nftPath, sbPath, nil
-}
-
-func validateGeneratedSingBox(data []byte) error {
-	raw := string(data)
-	for _, forbidden := range []string{
-		`"detour": "direct"`,
-		`"domain_strategy"`,
-		`"rule_set"`,
-		`"rule-set"`,
-		`"/tmp/sing-box/rulesets`,
-	} {
-		if strings.Contains(raw, forbidden) {
-			return fmt.Errorf("generated sing-box config contains unsupported %s; zakop must not generate sing-box rule-set files", forbidden)
-		}
-	}
-	return nil
+	err = xrayRuntime(cfg, opts, false)
+	return cfg, nftPath(opts), filepath.Join(opts.outDir, "xray.json"), err
 }
 
 func nftPath(opts options) string {
 	return filepath.Join(opts.outDir, nftFileName)
-}
-
-func singBoxPath(opts options) string {
-	return filepath.Join(opts.outDir, sbFileName)
 }
 
 func requireCommand(name string) error {

@@ -66,17 +66,20 @@ return view.extend({
 		o = s.option(form.DynamicList, 'lan_iface', _('LAN interfaces'));
 		o.placeholder = 'br-lan';
 
-		o = s.option(form.Value, 'singbox_bin', _('sing-box binary'));
-		o.placeholder = '/usr/libexec/zakop/sing-box';
-
-		o = s.option(form.Value, 'singbox_dns_fakeip', _('FakeIP DNS listener'));
-		o.placeholder = '127.0.0.1:15353';
-
-		o = s.option(form.Value, 'singbox_dns_real_direct', _('Real direct DNS listener'));
-		o.placeholder = '127.0.0.1:15354';
-
-		o = s.option(form.Value, 'singbox_dns_real_proxy', _('Real proxy DNS listener'));
-		o.placeholder = '127.0.0.1:15355';
+		// Editing existing installations keeps their UCI keys and custom ports.
+		function listener(name, label, placeholder) {
+			var key = 'core_dns_' + name;
+			if (!uci.get('zakop', 'main', key)) {
+				if (uci.get('zakop', 'main', 'singbox_dns_' + name))
+					key = 'singbox_dns_' + name;
+				else if (name == 'fakeip' && uci.get('zakop', 'main', 'singbox_dns'))
+					key = 'singbox_dns';
+			}
+			s.option(form.Value, key, label).placeholder = placeholder;
+		}
+		listener('fakeip', _('FakeIP DNS listener'), '127.0.0.1:15353');
+		listener('real_direct', _('Real direct DNS listener'), '127.0.0.1:15354');
+		listener('real_proxy', _('Real proxy DNS listener'), '127.0.0.1:15355');
 
 		o = s.option(form.Value, 'tproxy_port', _('TProxy port'));
 		o.datatype = 'port';

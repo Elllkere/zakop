@@ -111,7 +111,7 @@ func read(path string) string {
 	return string(b)
 }
 
-// No argv, environment, UCI dump or generated sing-box JSON is collected.
+// No argv, environment, UCI dump or generated xray JSON is collected.
 func processes() string {
 	entries, _ := filepath.Glob("/proc/[0-9]*/comm")
 	var b strings.Builder
@@ -119,7 +119,7 @@ func processes() string {
 		name := strings.TrimSpace(read(p))
 		pid := filepath.Base(filepath.Dir(p))
 		fmt.Fprintf(&b, "pid=%s comm=%s\n", pid, name)
-		if name == "sing-box" || name == "zakopd" {
+		if name == "xray" || name == "zakopd" {
 			fds, _ := os.ReadDir(filepath.Join(filepath.Dir(p), "fd"))
 			fmt.Fprintf(&b, "fds=%d\n%s\n", len(fds), read(filepath.Join(filepath.Dir(p), "status")))
 		}
@@ -276,13 +276,13 @@ func suspicious(ctx context.Context, cfg config.Config) string {
 	found := false
 	entries, _ := filepath.Glob("/proc/[0-9]*/comm")
 	for _, p := range entries {
-		if strings.TrimSpace(read(p)) == "sing-box" {
+		if strings.TrimSpace(read(p)) == "xray" {
 			found = true
 			break
 		}
 	}
 	if !found {
-		result = append(result, "singbox-missing")
+		result = append(result, "xray-missing")
 	}
 	routes := run(ctx, "ip", "-4", "route", "show", "table", strconv.Itoa(cfg.Main.Table))
 	if !tproxy.RoutePresent(routes) {

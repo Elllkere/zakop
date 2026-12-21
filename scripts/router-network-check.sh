@@ -9,7 +9,7 @@ mode="${1:-check}"
 case "$mode" in check|lifecycle) ;; *) echo "usage: $0 [check|lifecycle]" >&2; exit 1 ;; esac
 work="$(mktemp -d /tmp/zakop-network-check.XXXXXX)"
 cleanup() {
-	rm -f "$work/zakop.nft" "$work/sing-box.json" "$work/rules.before" "$work/rules.after"
+	rm -f "$work/zakop.nft" "$work/xray.json" "$work/rules.before" "$work/rules.after"
 	rmdir "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -23,7 +23,7 @@ check_state() {
 	ip -4 route show table "$table"
 	nft list chain inet zakop prerouting
 	nft list chain inet zakop from_lan
-	pidof sing-box || true
+	pidof xray || true
 	pidof zakopd || true
 	if command -v ss >/dev/null 2>&1; then ss -s; ss -lnptu; fi
 }

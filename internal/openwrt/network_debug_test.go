@@ -13,8 +13,8 @@ func TestNetworkObserverBuildFlavor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, flavor := range []string{"production", "network-debug"} {
-		render := exec.Command("awk", "-v", "flavor="+flavor, `/# BEGIN NETWORKDEBUG/ { skip = (flavor == "production"); next } /# END NETWORKDEBUG/ { skip = 0; next } !skip { print }`, initPath)
+	for _, flavor := range []string{"xray", "network-debug"} {
+		render := exec.Command("awk", "-v", "flavor="+flavor, `/# BEGIN NETWORKDEBUG/ { skip = (flavor == "xray"); next } /# END NETWORKDEBUG/ { skip = 0; next } !skip { print }`, initPath)
 		data, err := render.Output()
 		if err != nil {
 			t.Fatal(err)
@@ -25,7 +25,9 @@ func TestNetworkObserverBuildFlavor(t *testing.T) {
 		}
 		script := `
 . "$1"
-ZAKOPD=true
+ZAKOPD=stub_zakopd
+stub_zakopd() { if [ "$1" = core ]; then echo xray; fi; }
+stop_service() { echo "unexpected cleanup"; exit 1; }
 config_load() { :; }
 config_get_bool() { eval "$1=1"; }
 config_get() { eval "$1=true"; }

@@ -11,21 +11,15 @@ Technical terms (`direct`, `proxy`, `block`, `FakeIP`, `TProxy`, `provider`,
 zakopd version
 zakopd check
 zakopd compile
-/usr/libexec/zakop/sing-box check -c /tmp/zakop/sing-box.json
+/usr/libexec/zakop/xray run -test -config /tmp/zakop/xray.json
 /etc/init.d/zakop restart
 zakopd status
-```
-
-Если используется system `sing-box`:
-
-```sh
-sing-box check -c /tmp/zakop/sing-box.json
 ```
 
 Logs:
 
 ```sh
-logread | grep -E 'zakopd|sing-box|dnsmasq' | tail -n 120
+logread | grep -E 'zakopd|dnsmasq' | tail -n 120
 ```
 
 ## Routing Semantics
@@ -195,7 +189,7 @@ dig @127.0.0.1 -p 5353 youtube.com AAAA
 dig @127.0.0.1 -p 5353 example.org A
 ```
 
-sing-box listeners:
+Xray listeners:
 
 ```sh
 dig @127.0.0.1 -p 15353 youtube.com A
@@ -222,7 +216,7 @@ Client Subnet:
 
 ```sh
 zakopd version
-logread | grep -E 'zakopd|dnsmasq|sing-box' | tail -n 120
+logread | grep -E 'zakopd|dnsmasq' | tail -n 120
 ```
 
 ## nft/TProxy Checks
@@ -278,10 +272,10 @@ local default dev lo
 DNS terminology:
 
 - `dns_listen`: local zakopd listener used by dnsmasq.
-- `singbox_dns_fakeip`: FakeIP listener, default `127.0.0.1:15353`.
-- `singbox_dns_real_direct`: real DNS direct listener, default
+- `core_dns_fakeip`: FakeIP listener, default `127.0.0.1:15353`.
+- `core_dns_real_direct`: real DNS direct listener, default
   `127.0.0.1:15354`.
-- `singbox_dns_real_proxy`: real DNS proxy listener, default
+- `core_dns_real_proxy`: real DNS proxy listener, default
   `127.0.0.1:15355`.
 
 Real DNS via DoH:
@@ -320,7 +314,7 @@ addsubnet='32'
 ```
 
 `addsubnet=32` is used only so zakopd can recover LAN client IP. zakopd strips
-EDNS Client Subnet before forwarding DNS to sing-box/public resolvers.
+EDNS Client Subnet before forwarding DNS to Xray/public resolvers.
 
 When `manage_dnsmasq=1`, zakop also redirects plain IPv4 LAN DNS on TCP/UDP port
 53 to dnsmasq. This is required for domain/FakeIP rules when clients behind a
@@ -347,12 +341,10 @@ uci show dhcp.@dnsmasq[0] | grep '127.0.0.1#5353'
 zakopd debug
 uci show zakop
 nft list table inet zakop
-grep -nE 'rule_set|rule-set|/tmp/sing-box/rulesets|"detour": "direct"' /tmp/zakop/sing-box.json
-logread | grep -E 'zakopd|sing-box|dnsmasq' | tail -n 120
+zakopd logs xray
+logread | grep -E 'zakopd|dnsmasq' | tail -n 120
 ```
 
-`grep` above should not find legacy sing-box rule-set paths or
-`"detour": "direct"`.
 
 ## Local Archive Test
 

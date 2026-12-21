@@ -58,7 +58,7 @@ function updateStatusText(update) {
 	case 'current':
 		return _('Up to date');
 	default:
-		return _('Version check failed');
+		return _('Xray release unavailable');
 	}
 }
 
@@ -155,7 +155,7 @@ function firstProxyOutboundTag() {
 	uci.sections('zakop', 'outbound', function(section, sid) {
 		var tag = String(section.tag || sid || section['.name'] || '').trim();
 
-		if (first == '' && tag != '' && !isReservedOutboundTag(tag))
+		if (first == '' && zakopUI.outboundValidation(tag) === true && tag != '' && !isReservedOutboundTag(tag))
 			first = tag;
 	});
 
@@ -172,7 +172,7 @@ function addProxyOutboundChoices(option) {
 		if (tag == '' || isReservedOutboundTag(tag))
 			return;
 
-		if (first == '')
+		if (first == '' && zakopUI.outboundValidation(tag) === true)
 			first = tag;
 		option.value(tag, label || tag);
 	});
@@ -184,6 +184,8 @@ function addProxyOutboundChoices(option) {
 			option.value(tag, _('Pool: %s').format(label || tag));
 	});
 
+	option.validate = function(sid, value) { return zakopUI.outboundValidation(value); };
+	zakopUI.disableUnsupportedChoices(option);
 	option.default = first;
 	return first;
 }
@@ -517,8 +519,8 @@ function forceGeneralState() {
 
 return view.extend({
 	load: function() {
-		return uci.load('zakop').then(function() {
-			var singboxBin = uci.get('zakop', 'main', 'singbox_bin') || '/usr/libexec/zakop/sing-box';
+		return zakopUI.loadOutbounds().then(function() {
+			var coreBin = '/usr/libexec/zakop/xray';
 
 			zakopUI.syncRulesTab();
 
@@ -526,9 +528,9 @@ return view.extend({
 				commandResult('/etc/init.d/zakop', [ 'status' ]),
 				commandResult('/etc/init.d/zakop', [ 'enabled' ]),
 				commandResult('/bin/pidof', [ 'zakopd' ]),
-				commandResult('/bin/pidof', [ 'sing-box' ]),
+				commandResult('/bin/pidof', [ 'xray' ]),
 				commandResult('/usr/bin/zakopd', [ 'version' ]),
-				commandResult(singboxBin, [ 'version' ])
+				commandResult(coreBin, [ 'version' ])
 			]);
 		});
 	},
@@ -595,7 +597,7 @@ return view.extend({
 			E('p', { 'class': 'spinning' }, [ _('Downloading and installing the latest release...') ])
 		]);
 
-		return fs.exec('/usr/share/zakop/upgrade.sh', [ '--luci' ])
+		return zakopUI.runJob('upgrade')
 			.then(function(res) {
 				if (!res || res.code) {
 					ui.showModal(_('zakop update'), [
@@ -657,11 +659,15 @@ return view.extend({
 				var latestOutput = latestField ? latestField.querySelector('output') : null;
 				var statusOutput = statusField ? statusField.querySelector('output') : null;
 				var updateButton = updateField ? updateField.querySelector('button') : null;
-				var available = update.status == 'available';
+				var available = update.status == 'available' && !this.map.readonly;
 
 				this.updateState.current = update.current;
 				this.updateState.latest = update.latest;
 				this.updateState.status = update.status;
+				// Map.save() redraws the button from the option, not the live DOM.
+				this.updateOption.readonly = !available;
+				this.updateOption.inputtitle = available ? _('Update') : updateStatusText(update);
+				this.updateOption.inputstyle = available ? 'apply' : 'button';
 
 				if (latestOutput)
 					latestOutput.textContent = update.latest || '-';
@@ -669,7 +675,7 @@ return view.extend({
 					statusOutput.textContent = updateStatusText(update);
 				if (updateButton) {
 					updateButton.disabled = !available;
-					updateButton.textContent = available ? _('Update') : updateStatusText(update);
+					updateButton.textContent = this.updateOption.inputtitle;
 					updateButton.classList.toggle('cbi-button-apply', available);
 					updateButton.classList.toggle('cbi-button-button', !available);
 				}
@@ -691,9 +697,9 @@ return view.extend({
 			service: data[0],
 			autostart: data[1],
 			zakopd: data[2],
-			singbox: data[3],
+			xray: data[3],
 			zakopdVersion: data[4],
-			singboxVersion: data[5],
+			xrayVersion: data[5],
 			update: this.updateState
 		};
 		serviceRunning = state.service && state.service.code == 0;
@@ -710,9 +716,9 @@ return view.extend({
 			return serviceStatus(state.service);
 		};
 
-		o = s.option(form.DummyValue, '_singbox_status', _('sing-box status'));
+		o = s.option(form.DummyValue, '_xray_status', _('Xray status'));
 		o.cfgvalue = function() {
-			return processStatus(state.singbox);
+			return processStatus(state.xray);
 		};
 
 		o = s.option(form.DummyValue, '_autostart_status', _('Autostart'));
@@ -725,12 +731,12 @@ return view.extend({
 			return outputLine(state.zakopdVersion);
 		};
 
-		o = s.option(form.DummyValue, '_singbox_version', _('sing-box version'));
+		o = s.option(form.DummyValue, '_xray_version', _('Xray version'));
 		o.cfgvalue = function() {
-			return outputLine(state.singboxVersion);
+			return outputLine(state.xrayVersion);
 		};
 
-		o = s.option(form.DummyValue, '_latest_version', _('Latest zakop release'));
+		o = s.option(form.DummyValue, '_latest_version', _('Latest zakop release (Xray)'));
 		o.cfgvalue = function() {
 			return state.update.latest || '-';
 		};
@@ -752,9 +758,10 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Button, '_zakop_update', _('zakop update'));
+		this.updateOption = o;
 		o.inputtitle = updateAvailable ? _('Update') : updateStatusText(state.update);
 		o.inputstyle = updateAvailable ? 'apply' : 'button';
-		o.readonly = !updateAvailable;
+		o.readonly = !updateAvailable || m.readonly;
 		o.onclick = L.bind(function() {
 			this.showUpgradeConfirmation();
 		}, this);

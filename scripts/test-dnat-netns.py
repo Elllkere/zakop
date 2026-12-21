@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Integration harness for a disposable Linux VM with root/CAP_NET_ADMIN.
 
-Uses generated Zakop nft + sing-box JSON and real sing-box; never host fw4.
+Uses generated Zakop nft + xray JSON and real xray; never host fw4.
 Creates only uniquely named namespaces; does not touch the host ruleset/routes.
-Requires iproute2, nft, conntrack, sysctl, Python3, zakopd and sing-box >=1.12.
+Requires iproute2, nft, conntrack, sysctl, Python3, zakopd and the zakop Xray build.
 """
 import argparse
 import json
@@ -24,7 +24,7 @@ def command(*args, input=None, check=True):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zakopd", required=True)
-    parser.add_argument("--sing-box", required=True)
+    parser.add_argument("--xray", required=True)
     parser.add_argument("--duration", type=int, default=60)
     parser.add_argument("--flows", type=int, default=4)
     parser.add_argument("--mbps", type=float, default=1)
@@ -33,7 +33,7 @@ def main():
     args = parser.parse_args()
     if not 5 <= args.duration <= 43200 or not 1 <= args.flows <= 128 or args.mbps <= 0 or args.reloads < 0:
         parser.error("duration=5..43200, flows=1..128, mbps>0, reloads>=0")
-    zakopd, singbox = str(Path(args.zakopd).resolve()), str(Path(args.sing_box).resolve())
+    zakopd, xray = str(Path(args.zakopd).resolve()), str(Path(args.xray).resolve())
     stress = str(Path(__file__).with_name("dnat-stress.py").resolve())
     prefix = "zk" + uuid.uuid4().hex[:7]
     internet, router, lan = [prefix + x for x in ("i", "r", "l")]
@@ -87,9 +87,9 @@ config outbound 'test_proxy'
  option password 'synthetic-test-only'
 """)
             ns(router, zakopd, "compile", "-config", str(cfg), "-out-dir", str(work))
-            ns(router, singbox, "check", "-c", str(work / "sing-box.json"))
-            with (work / "singbox.log").open("w") as log:
-                sb = start(router, singbox, "run", "-c", str(work / "sing-box.json"), stdout=log, stderr=log)
+            ns(router, xray, "run", "-test", "-config", str(work / "xray.json"))
+            with (work / "xray.log").open("w") as log:
+                core = start(router, xray, "run", "-config", str(work / "xray.json"), stdout=log, stderr=log)
                 ns(router, "ip", "rule", "add", "fwmark", "0x101", "table", "101")
                 ns(router, "ip", "route", "add", "local", "default", "dev", "lo", "table", "101")
                 ns(router, "nft", "-c", "-f", str(work / "zakop.nft"))
@@ -119,8 +119,8 @@ table inet observe {
                 with (work / "server.log").open("w") as slog:
                     start(lan, sys.executable, stress, "server", "--listen", "192.168.8.2", stdout=slog, stderr=slog)
                     time.sleep(1)
-                    if sb.poll() is not None:
-                        raise RuntimeError("sing-box exited: " + (work / "singbox.log").read_text())
+                    if core.poll() is not None:
+                        raise RuntimeError("xray exited: " + (work / "xray.log").read_text())
                     # Positive control: a LAN TCP flow must reach the actual TProxy socket.
                     ns(lan, sys.executable, "-c", "import socket; s=socket.create_connection(('11.0.0.2',44444),5); s.close()")
                     success = ns(router, "nft", "list", "counter", "inet", "zakop", "debug_tproxy_success")

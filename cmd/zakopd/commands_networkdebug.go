@@ -18,8 +18,8 @@ func runBuildCommand(args []string) (bool, error) {
 	if args[0] != "network-debug" {
 		return false, nil
 	}
-	if len(args) != 2 || (args[1] != "watch" && args[1] != "manual" && args[1] != "sample" && args[1] != "ifdown" && args[1] != "singbox-exit" && args[1] != "dns-health") {
-		return true, fmt.Errorf("usage: zakopd network-debug <manual|sample|watch|ifdown|singbox-exit|dns-health>")
+	if len(args) != 2 || (args[1] != "watch" && args[1] != "manual" && args[1] != "sample" && args[1] != "ifdown" && args[1] != "xray-exit" && args[1] != "dns-health") {
+		return true, fmt.Errorf("usage: zakopd network-debug <manual|sample|watch|ifdown|xray-exit|dns-health>")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

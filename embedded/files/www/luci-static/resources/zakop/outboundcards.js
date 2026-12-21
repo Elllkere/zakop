@@ -1,5 +1,7 @@
 'use strict';
 'require baseclass';
+'require uci';
+'require zakop.ui as zakopUI';
 'require zakop.i18n as zakopI18n';
 
 var _ = zakopI18n.translate;
@@ -24,6 +26,9 @@ var cardStyle = `
  border-radius:10px; background:rgba(127,127,127,.035)!important; color:inherit!important;
  box-shadow:0 1px 2px rgba(0,0,0,.035); transition:border-color .12s,box-shadow .12s;
 }
+.zakop-outbound-cards .zakop-outbound-card.has-notice { grid-template-areas:'name name' 'type latency' 'server server' 'notice notice' 'actions actions'; }
+.zakop-outbound-cards .zakop-outbound-notice { grid-area:notice; font-size:12px; line-height:1.4; overflow-wrap:anywhere; border-left:3px solid #c18926; padding-left:6px; }
+.zakop-outbound-cards .zakop-outbound-notice.blocked { border-color:#ce4545; font-weight:600; }
 .zakop-outbound-cards .zakop-outbound-card::before,
 .zakop-outbound-cards .zakop-outbound-card::after { display:none!important; }
 .zakop-outbound-cards .zakop-outbound-grid > .cbi-section-table-titles,
@@ -53,6 +58,37 @@ var cardStyle = `
 .zakop-outbound-cards .cbi-section-create .cbi-button { margin:0!important; }
 @media (prefers-reduced-motion:reduce) { .zakop-outbound-cards .zakop-outbound-card { transition:none; } }
 `;
+
+function servers(profile) {
+	var b = profile.balancer;
+	var list = b ? profile.outbounds : [ profile ];
+	var prefixes = b && typeof b.selector == 'string' ? b.selector.split(',') : b && b.selector;
+	if (!Array.isArray(list)) return [];
+	return list.filter(function(item) {
+		return item && (!b || b.fallbackTag === item.tag || (Array.isArray(prefixes) &&
+			prefixes.some(function(prefix) { return String(item.tag).startsWith(prefix); })));
+	}).map(function(item) {
+		var settings = item.settings || {};
+		var peer = (settings.vnext || settings.servers || [ settings ])[0] || {};
+		var host = String(peer.address || '');
+		if (host.indexOf(':') >= 0) host = '[' + host + ']';
+		var row = (host ? host + (peer.port ? ':' + peer.port : '') : '—') +
+			(item.tag ? ' · ' + item.tag : '') + (b && b.fallbackTag === item.tag ? ' · ' + _('Fallback') : '');
+		var stream = item.streamSettings || {};
+		var xhttp = stream.xhttpSettings || stream.splithttpSettings || {};
+		var extra = xhttp.extra || xhttp;
+		if (typeof extra == 'string') {
+			try { extra = JSON.parse(extra); } catch (e) { extra = null; }
+		}
+		var down = extra && extra.downloadSettings;
+		if (down && typeof down.address == 'string' && down.port)
+			row += ' · ' + _('Download via %s').format(down.address + ':' + down.port);
+		var legacy = zakopUI.deprecatedFeatures(item.protocol, stream.method || stream.network);
+		if (legacy.length)
+			row += ' · ' + _('Deprecated') + ' (' + legacy.join(', ') + ')';
+		return row;
+	});
+}
 
 function render(section, state) {
 	var table = section.querySelector('.cbi-section-table');
@@ -85,15 +121,42 @@ function render(section, state) {
 		card.setAttribute('aria-label', name.title);
 		var server = card.querySelector('[data-name="server"]');
 		var port = card.querySelector('[data-name="port"]');
-		if (server && port) {
+		var sid = card.getAttribute('data-sid');
+		var type = uci.get('zakop', sid, 'type');
+		if (server && (type == 'balancer' || type == 'xray')) {
+			var addresses = [];
+			try { addresses = servers(JSON.parse(uci.get('zakop', sid, 'xray_profile'))); } catch (e) {}
+			server.textContent = '';
+			if (type == 'balancer') {
+				server.style.whiteSpace = 'normal';
+				server.appendChild(E('details', {}, [
+					E('summary', { 'style': 'cursor:pointer' }, [ _('Servers: %d').format(addresses.length) ]),
+					E('div', { 'style': 'max-height:14em;overflow:auto;overflow-wrap:anywhere' },
+						addresses.map(function(addr) { return E('div', {}, [ addr ]); }))
+				]));
+			} else {
+				server.textContent = addresses[0] || '—';
+			}
+		} else if (server && ((type == 'unsupported' && !uci.get('zakop', sid, 'server')) || /^\d+\.?$/.test(server.textContent.trim()))) {
+			server.textContent = _('Missing server address');
+		} else if (server && port) {
 			// Both are read-only previews; their UCI options remain in the form.
 			server.textContent = server.textContent.trim() + ':' + port.textContent.trim();
 			server.title = server.textContent;
 		}
+		var indicator = card.querySelector('[data-zakop-latency-tag]');
+		var notice = zakopUI.outboundNotice(indicator ? indicator.getAttribute('data-zakop-latency-tag') : card.getAttribute('data-sid'));
+		if (notice) {
+			card.classList.add('has-notice');
+			card.appendChild(E('div', {
+				'class': 'zakop-outbound-notice' + (notice.blocked ? ' blocked' : ''),
+				'title': notice.title || null
+			}, [ notice.text ]));
+		}
 		var protocol = card.querySelector('[data-name="type"]');
 		card.setAttribute('data-protocol', protocol ? protocol.textContent.trim().toLowerCase() : '');
 		card.setAttribute('data-search', (name.title + ' ' + (server ? server.textContent : '') + ' ' +
-			(protocol ? protocol.textContent : '') + ' ' + card.getAttribute('data-sid')).toLowerCase());
+			(protocol ? protocol.textContent : '') + ' ' + (notice ? notice.text + ' ' + (notice.title || '') : '') + ' ' + card.getAttribute('data-sid')).toLowerCase());
 		Array.prototype.forEach.call(card.children, function(cell) { cell.setAttribute('role', 'presentation'); });
 	});
 	var collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true, ignorePunctuation: true });

@@ -7,12 +7,12 @@
 
 ## Goal
 
-`zakop` - pre-sing-box policy router для OpenWrt/ImmortalWrt.
+`zakop` - policy router для OpenWrt/ImmortalWrt.
 
 Главное правило: routing decision должен происходить в `nftables` до того, как
-traffic попадет в `sing-box`.
+traffic попадет в `Xray`.
 
-`sing-box` используется только как:
+`Xray` используется только как:
 
 - владелец `FakeIP` DNS;
 - backend для `TProxy` inbound;
@@ -58,9 +58,10 @@ Installer:
 - ставит зависимости;
 - определяет CPU arch;
 - ставит нужный `zakopd`;
-- использует compatible system `sing-box`, если он есть;
-- иначе ставит managed `sing-box` в `/usr/libexec/zakop/sing-box`;
-- никогда не перезаписывает `/usr/bin/sing-box`.
+- проверяет SHA-256 и использует сборку Xray из релиза zakop в `/usr/libexec/zakop/xray`.
+- сохраняет системный `/usr/bin/sing-box`. При обновлении удаляет свободный
+  бинарник zakop `/usr/libexec/zakop/sing-box` только после двух проверенных
+  запусков Xray.
 
 Default archive URL:
 
@@ -77,7 +78,7 @@ https://github.com/elllkere/zakop/releases/latest/download/zakop-openwrt-embedde
 - `internal/provider`: remote provider update, IPv4 CIDR filtering/cache.
 - `internal/policy`: IPv4 CIDR parse/normalize/dedup/collapse.
 - `internal/nft`: nftables config generation.
-- `internal/singbox`: sing-box config generation/check support.
+- `internal/xray`: Xray config generation/check support.
 - `internal/tproxy`: policy routing lifecycle.
 - `internal/status`: status/debug checks.
 - `embedded/files/etc/init.d/zakop`: procd service.
@@ -88,26 +89,27 @@ https://github.com/elllkere/zakop/releases/latest/download/zakop-openwrt-embedde
 - `/etc/config/zakop`
 - `/etc/init.d/zakop`
 - `/usr/bin/zakopd`
-- `/usr/libexec/zakop/sing-box`
+- `/usr/libexec/zakop/xray`
 - `/usr/share/zakop/`
 - `/etc/zakop/provider-cache/`
 - `/etc/zakop/dnsmasq-state/`
 - `/tmp/zakop/zakop.nft`
-- `/tmp/zakop/sing-box.json`
-- `/tmp/zakop/sing-box.log`
+- `/tmp/zakop/xray.json`
+- `/tmp/zakop/xray.log`
 - `/var/lib/zakop/`
 
 ## Lifecycle
 
 Start sequence:
 
-1. `/etc/init.d/zakop` runs `zakopd check`.
-2. Runs `zakopd compile`.
-3. Runs `zakopd apply`.
-4. Checks generated sing-box config.
-5. Starts `zakopd run`.
-6. Starts selected `sing-box run -c /tmp/zakop/sing-box.json`.
-7. Configures dnsmasq integration and cron jobs.
+1. `zakopd check` validates Xray and nftables in a temporary directory.
+2. `zakopd compile` writes `zakop.nft`, `routing.lua` and `xray.json`.
+3. procd starts `zakopd run` and Xray via `run-xray-log.sh`.
+4. `zakopd ready` checks the selected real DNS path.
+5. `zakopd apply` checks that the compiled files still match and enables capture.
+6. The init script configures managed dnsmasq and waits for a loopback DNS
+   reply on its configured port when using default bindings. Failed startup
+   restores direct routing and DNS. Cron setup follows a successful start.
 
 Stop sequence:
 
@@ -116,7 +118,7 @@ Stop sequence:
 - restores dnsmasq `server`, `noresolv`, `addsubnet`;
 - removes zakop-owned cron block.
 
-Stop/disable must not kill unrelated system `sing-box`.
+Stop/disable must not kill unrelated system `Xray`.
 
 ## nft/TProxy Model
 
@@ -141,18 +143,17 @@ Concrete outbound ports come first in UCI order; pool ports are appended in UCI
 order, so adding a pool does not renumber existing outbound listeners. Its port
 is `tproxy_port + target_index`. nftables therefore preserves the selected
 outbound or pool for packet-level IP/CIDR rules without expanding provider CIDRs
-into sing-box rules.
+into Xray rules.
 
-An outbound pool is emitted as a sing-box `selector`. zakopd probes its concrete
-members through the localhost-only Clash API in strict list order and selects
-the first healthy member. It repeats the ordered check periodically, which also
-returns a recovered higher-priority member to service. This management loop
-does not proxy transparent traffic and does not add router-self nft rules.
+For pools, zakopd probes members via loopback tunnels in priority order.
+It selects the first healthy member via the local Xray API. New connections
+use the selected pool member. Router-originated probes bypass nft capture.
 
-FakeIP traffic initially enters the first TProxy inbound. Before sing-box route
-matching, FakeIP reverse mapping restores the domain; generated ordered domain
-route rules then select the outbound configured on the matching zakop rule.
-Unmatched sing-box traffic has `route.final=direct`.
+Xray restores domains through FakeDNS and applies the ordered domain
+rules in `routing.lua`. A separate listener handles scoped client lookups.
+Unknown targets and stale unmapped FakeIPs are blocked. For packet-only
+rules the inbound port identifies the target selected by nftables.
+Incompatible stored profiles keep their original tags and port positions.
 
 `TProxy` policy routing:
 
@@ -170,7 +171,7 @@ Client policy:
 
 - absent/default: follows `routing_mode`;
 - `proxy`: force non-reserved TCP/UDP traffic from client through zakop; optional
-  `outbound` selects a custom sing-box outbound for that client;
+  `outbound` selects a custom Xray outbound for that client;
 - `direct`: hard bypass, real DNS only, no FakeIP.
 
 `routing_mode`:
@@ -192,13 +193,13 @@ Rule action:
 DNS path:
 
 ```text
-LAN DNS -> dnsmasq -> zakopd -> selected sing-box DNS listener
+LAN DNS -> dnsmasq -> zakopd -> selected Xray DNS listener
 ```
 
 Packet path:
 
 ```text
-LAN traffic -> nft decides before sing-box
+LAN traffic -> nft decides before Xray
 ```
 
 `zakopd` listens on `dns_listen`, by default:
@@ -214,22 +215,22 @@ LAN traffic -> nft decides before sing-box
 - `real-proxy`;
 - `block`.
 
-`sing-box` handles actual DNS transport:
+`Xray` handles actual DNS transport:
 
 - UDP DNS;
 - TCP DNS;
 - DoT;
 - DoH.
 
-Local sing-box DNS listeners:
+Local Xray DNS listeners:
 
-- `singbox_dns_fakeip`: `127.0.0.1:15353`
-- `singbox_dns_real_direct`: `127.0.0.1:15354`
-- `singbox_dns_real_proxy`: `127.0.0.1:15355`
+- `core_dns_fakeip`: `127.0.0.1:15353`
+- `core_dns_real_direct`: `127.0.0.1:15354`
+- `core_dns_real_proxy`: `127.0.0.1:15355`
 
-sing-box process logs are not forwarded to OpenWrt `logread`. `/etc/init.d/zakop`
-starts sing-box through `/usr/share/zakop/run-sing-box-log.sh`, which writes
-volatile logs to `/tmp/zakop/sing-box.log`; LuCI exposes that file through the
+Xray process logs are not forwarded to OpenWrt `logread`. `/etc/init.d/zakop`
+starts Xray through `/usr/share/zakop/run-xray-log.sh`, which writes
+volatile logs to `/tmp/zakop/xray.log`; LuCI exposes that file through the
 `Logs` page. The default path is under `/tmp` to avoid persistent flash/overlay
 writes.
 
@@ -251,18 +252,18 @@ Real DNS config:
 - Direct rules and direct clients always use real DNS.
 - `routing_mode=global` returns real DNS by default.
 - Block rules answer locally with NXDOMAIN/NODATA/block response.
-- AAAA for FakeIP domains returns NODATA when `filter_aaaa_for_fakeip=1`.
+- AAAA for FakeIP domains returns NODATA while IPv6 routing is unavailable.
 
 dnsmasq uses `addsubnet=32` so `zakopd` can recover original LAN client IP
 through EDNS Client Subnet. `zakopd` strips ECS before forwarding queries to
-sing-box/public resolvers.
+Xray/public resolvers.
 
 With `manage_dnsmasq=1`, the nftables table also redirects plain IPv4 LAN
 TCP/UDP port 53 traffic to the router's dnsmasq. This covers clients behind an
 AP/bridge which select a different classic DNS server. Encrypted DNS (DoH/DoT)
 is not intercepted. At service startup, nft/TProxy and the dnsmasq upstream
 switch are enabled only after an end-to-end real-DNS probe through zakopd and
-sing-box succeeds.
+Xray succeeds.
 
 Network and configuration reload triggers use rc.common's normal procd-aware
 start path. They must not invoke `start_service()` directly: that bypasses
@@ -358,7 +359,7 @@ resolved to:
 ```
 
 If a referenced provider cache is still missing, compile warns and treats that
-provider reference as empty. Startup must continue so `zakopd` and `sing-box`
+provider reference as empty. Startup must continue so `zakopd` and `Xray`
 can run with the remaining valid policy.
 
 Manual update:
@@ -439,8 +440,8 @@ Imported nodes and subscription nodes are ordinary outbound sections and are
 selectable by rules.
 
 Outbound latency tests are management-only. `zakopd outbounds latency` starts
-a temporary sing-box Clash API controller on localhost and queries the native
-URLTest delay endpoint for each selected custom outbound. It discards a warm-up
+a temporary Xray instance with loopback HTTP listeners and measures
+curl request time for each selected custom outbound. It discards a warm-up
 pass, reports the measured pass, and exits after producing JSON. It does not
 install nftables rules, create an automatic selector, or route router-self
 traffic through the transparent proxy path.

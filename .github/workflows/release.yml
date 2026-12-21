@@ -39,7 +39,9 @@ jobs:
         run: |
           go test ./...
           go test -tags networkdebug ./...
-          sh -n embedded/*.sh scripts/*.sh embedded/files/usr/share/zakop/*.sh embedded/files/usr/share/zakop/providers/*.sh
+          for file in embedded/*.sh scripts/*.sh embedded/files/usr/share/zakop/*.sh embedded/files/usr/share/zakop/providers/*.sh; do
+            sh -n "$file"
+          done
           jq empty embedded/files/usr/share/luci/menu.d/*.json
           jq empty embedded/files/usr/share/rpcd/acl.d/*.json
           sh -n embedded/files/etc/init.d/zakop
@@ -54,35 +56,26 @@ jobs:
           ZAKOP_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           GOCACHE: /tmp/zakop-go-cache
         run: |
-          ./embedded/pack.sh
-          ./scripts/test-archive.sh
-          ./embedded/pack.sh --network-debug
-          ./scripts/test-archive.sh dist/zakop-openwrt-network-debug.tar.gz
-          sha256sum dist/zakop-openwrt-embedded.tar.gz > dist/zakop-openwrt-embedded.tar.gz.sha256
-          sha256sum dist/zakop-openwrt-network-debug.tar.gz > dist/zakop-openwrt-network-debug.tar.gz.sha256
-          printf '%s\n' "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}" > dist/zakop-version.txt
+          ./scripts/prepare-release.sh
+          gzip -dc dist/release/zakop-xray-linux-amd64.gz > "$RUNNER_TEMP/zakop-xray"
+          chmod +x "$RUNNER_TEMP/zakop-xray"
+          XRAY_BIN="$RUNNER_TEMP/zakop-xray" XRAY_ZAKOP_BIN="$RUNNER_TEMP/zakop-xray" \
+            go test -count=1 -v ./internal/xray ./cmd/zakopd
 
       - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
+          cd dist/release
+          sha256sum -c SHA256SUMS
+          assets=(SHA256SUMS zakop-openwrt-{embedded,xray,network-debug}.tar.gz.sha256)
+          while read -r sum file; do assets+=("$file"); done < SHA256SUMS
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/zakop-openwrt-embedded.tar.gz \
-              dist/zakop-openwrt-embedded.tar.gz.sha256 \
-              dist/zakop-openwrt-network-debug.tar.gz \
-              dist/zakop-openwrt-network-debug.tar.gz.sha256 \
-              dist/zakop-version.txt \
-              --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" \
-              dist/zakop-openwrt-embedded.tar.gz \
-              dist/zakop-openwrt-embedded.tar.gz.sha256 \
-              dist/zakop-openwrt-network-debug.tar.gz \
-              dist/zakop-openwrt-network-debug.tar.gz.sha256 \
-              dist/zakop-version.txt \
+            gh release create "$TAG" "${assets[@]}" \
               --title "$TAG" \
-              --generate-notes \
+              --notes-file ../../docs/RELEASE_NOTES.md \
               --verify-tag
           fi

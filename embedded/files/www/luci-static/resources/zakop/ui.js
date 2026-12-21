@@ -308,7 +308,124 @@ function syncRulesTab() {
 	}
 }
 
+// Keep existing references visible even if a different core cannot run them.
+// Validation rejects the selection without falling back to another tag.
+var outboundNotices = Object.create(null);
+
+function deprecatedFeatures(protocol, transport) {
+	var features = [];
+	if (String(protocol).toLowerCase() == 'trojan') features.push('Trojan');
+	switch (String(transport).toLowerCase()) {
+	case 'ws': features.push('WebSocket'); break;
+	case 'grpc': features.push('gRPC'); break;
+	case 'httpupgrade': features.push('HTTPUpgrade'); break;
+	}
+	return features;
+}
+
+function loadOutbounds() {
+	return Promise.all([ uci.load('zakop'), fs.exec('/usr/bin/zakopd', [ 'outbounds', 'compatibility' ]).then(function(res) {
+		if (res.code)
+			return null;
+		var data = JSON.parse(res.stdout);
+		return data && typeof data == 'object' && !Array.isArray(data) ? data : null;
+	}).catch(function() { return null; }) ]).then(function(results) {
+		var problems = results[1], names = Object.create(null);
+		uci.sections('zakop', 'outbound', function(s, sid) {
+			names[String(s.tag || sid || s['.name']).trim()] = s.label;
+		});
+		outboundNotices = Object.create(null);
+		uci.sections('zakop', 'outbound', function(s, sid) {
+			var tag = String(s.tag || sid || s['.name']).trim();
+			var issue = problems && Object.prototype.hasOwnProperty.call(problems, tag) && problems[tag];
+			var notes = [];
+			if (typeof issue == 'string' && issue) {
+				outboundNotices[tag] = { blocked: true, text: _('Unsupported — %s').format(_(issue)) };
+				return;
+			}
+			if (issue && issue.shared_with)
+				notes.push(_('Active server checks use the pingConfig of %s').format(names[issue.shared_with] || issue.shared_with));
+			if (issue && issue.connectivity_ignored)
+				notes.push(_('Skipped connectivity check. Use a public HTTP or HTTPS address.'));
+			if (!problems)
+				notes.push(_('Compatibility check failed'));
+			if (s.import_ignored) {
+				// Old imports can still carry these flags until the next refresh.
+				var ignored = String(s.import_ignored).split(/,\s*/).filter(function(key) {
+					if (s.type == 'hysteria2' && !s.utls_fingerprint && key == 'fp') return false;
+					if (s.type == 'vless' && s.reality == '1' && key == 'support-x25519mlkem768') return false;
+					return true;
+				}).map(function(key) {
+					return key == 'unknown' ? _('unknown options') : key;
+				});
+				if (ignored.length)
+					notes.push(_('Partially imported — ignored %s').format(ignored.join(', ')));
+			}
+			else if (s.imported == '1' && s.import_checked != '1')
+				notes.push(_('Old import — refresh to check options'));
+			var legacy = deprecatedFeatures(s.type, s.transport);
+			if (legacy.length)
+				notes.push(_('Deprecated'));
+			if (notes.length)
+				outboundNotices[tag] = { blocked: false, text: notes.join(' · '), title: legacy.join(', ') };
+		});
+		uci.sections('zakop', 'outbound_pool', function(s, sid) {
+			var tag = String(s.tag || sid || s['.name']).trim();
+			var members = Array.isArray(s.outbound) ? s.outbound : [ s.outbound ];
+			members.forEach(function(member) {
+				var issue = outboundNotices[member];
+				if (issue && issue.blocked)
+					outboundNotices[tag] = { blocked: true, text: member + ' — ' + issue.text };
+			});
+		});
+	});
+}
+
+function outboundValidation(tag) {
+	var notice = outboundNotices[tag];
+	return notice && notice.blocked ? notice.text : true;
+}
+
+// Keep LuCI's original labels and saved value. Use native disabled options
+// for ListValue and the LuCI dropdown's own selection guard for DynamicList.
+function disableUnsupportedChoices(option) {
+	var render = option.renderWidget;
+	option.renderWidget = function() {
+		var widget = render.apply(this, arguments);
+		var select = widget.querySelector('select');
+		if (select) {
+			for (var i = 0; i < select.options.length; i++) {
+				var item = select.options[i];
+				if (outboundValidation(item.value) !== true) {
+					item.disabled = true;
+					item.style.color = 'GrayText';
+				}
+			}
+		}
+		else {
+			var disableMembers = function() {
+				widget.querySelectorAll('li[data-value]').forEach(function(item) {
+					if (outboundValidation(item.getAttribute('data-value')) !== true) {
+						item.setAttribute('unselectable', '');
+						item.setAttribute('aria-disabled', 'true');
+						item.style.color = 'GrayText';
+					}
+				});
+			};
+			disableMembers();
+			// LuCI clears unselectable when a saved pool member is removed.
+			widget.addEventListener('cbi-dynlist-change', disableMembers);
+		}
+		return widget;
+	};
+}
+
 return baseclass.extend({
+	loadOutbounds: loadOutbounds,
+	deprecatedFeatures: deprecatedFeatures,
+	outboundNotice: function(tag) { return outboundNotices[tag]; },
+	outboundValidation: outboundValidation,
+	disableUnsupportedChoices: disableUnsupportedChoices,
 	applyAndRestart: applyAndRestart,
 	notify: notify,
 	runJob: runJob,

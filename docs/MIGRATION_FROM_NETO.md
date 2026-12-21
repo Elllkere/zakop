@@ -148,10 +148,7 @@ rm -rf /tmp/neto /tmp/providers
 ```sh
 zakopd check
 zakopd compile
-/usr/libexec/zakop/sing-box check -c /tmp/zakop/sing-box.json
+/usr/libexec/zakop/xray run -test -config /tmp/zakop/xray.json
 /etc/init.d/zakop start
 zakopd status
 ```
-
-Если используется system `sing-box`, возьмите фактический путь из
-`uci -q get zakop.main.singbox_bin` вместо `/usr/libexec/zakop/sing-box`.

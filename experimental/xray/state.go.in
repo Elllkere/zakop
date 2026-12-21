@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MPL-2.0
+package fakedns
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xtls/xray-core/common/cache"
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+)
+
+type zakopState struct {
+	mu     sync.Mutex
+	path   string
+	timer  *time.Timer
+	closed bool
+}
+
+type snapshot struct {
+	Range   string
+	Entries [][2]string
+}
+
+// The core's own LRU remains the sole authority. Each range gets its own
+// snapshot, in a private volatile directory owned by the service.
+func (h *Holder) restoreState(limit int) error {
+	dir := os.Getenv("ZAKOP_XRAY_CACHE_DIR")
+	if dir == "" || h.ipRange.IP.To4() == nil {
+		return nil
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("ZAKOP_XRAY_CACHE_DIR must be absolute")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("FakeDNS cache requires a private directory")
+	}
+	path := filepath.Join(dir, strings.ReplaceAll(h.ipRange.String(), "/", "-")+".json")
+	h.state = &zakopState{path: path}
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 8<<20+1))
+	if err != nil {
+		return err
+	}
+	var state snapshot
+	if len(data) > 8<<20 || json.Unmarshal(data, &state) != nil || state.Range != h.ipRange.String() {
+		return fmt.Errorf("invalid FakeDNS snapshot")
+	}
+	if len(state.Entries) > limit {
+		state.Entries = state.Entries[len(state.Entries)-limit:]
+	}
+	for _, e := range state.Entries {
+		domain, addr := e[0], net.ParseAddress(e[1])
+		if domain == "" || len(domain) > 255 || !addr.Family().IsIPv4() || !h.ipRange.Contains(addr.IP()) {
+			return fmt.Errorf("invalid FakeDNS snapshot entry")
+		}
+		if _, ok := h.domainToIP.Get(domain); ok {
+			return fmt.Errorf("duplicate FakeDNS domain")
+		}
+		if _, ok := h.domainToIP.PeekKeyFromValue(addr); ok {
+			return fmt.Errorf("duplicate FakeDNS IP")
+		}
+		h.domainToIP.Put(domain, addr)
+	}
+	return nil
+}
+
+func (h *Holder) scheduleSave() {
+	s := h.state
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.timer == nil {
+		s.timer = time.AfterFunc(time.Second, func() {
+			if err := h.saveState(false); err != nil {
+				errors.LogWarning(context.Background(), "FakeDNS snapshot: ", err)
+				h.scheduleSave()
+			}
+		})
+	}
+}
+
+func (h *Holder) saveState(closing bool) error {
+	s := h.state
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = closing
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	state := snapshot{Range: h.ipRange.String()}
+	cache.VisitOldestFirst(h.domainToIP, func(k, v any) {
+		state.Entries = append(state.Entries, [2]string{k.(string), v.(net.Address).String()})
+	})
+	f, err := os.CreateTemp(filepath.Dir(s.path), ".snapshot-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(state)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), s.path)
+}

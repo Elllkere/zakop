@@ -4,19 +4,28 @@ set -eu
 
 BASE_URL="${ZAKOP_BASE_URL:-https://github.com/elllkere/zakop/releases/latest/download}"
 ARCHIVE_NAME="zakop-openwrt-embedded.tar.gz"
-WORK_DIR="${TMPDIR:-/tmp}/zakop-install.$$"
-MANAGED_SINGBOX="/usr/libexec/zakop/sing-box"
-MIN_SINGBOX_VERSION="1.12.0"
+INSTALL_ROOT=""
+WORK_DIR=""
+BUILD_FLAVOR=""
+MANAGED_XRAY="/usr/libexec/zakop/xray"
+XRAY_BIN=""
 LOCAL_ARCHIVE=""
 DRY_RUN=0
 VERBOSE=0
 LANGUAGE_CHOICE=""
 EXISTING_INSTALL=0
 LEGACY_NETO_INSTALL=0
+ROLLBACK_BIN=""
+STAGED_FILE=""
+ROLLBACK_PENDING=0
+SERVICE_TOUCHED=0
+VERIFIED_STARTS=0
+WAS_RUNNING=0
+WAS_ENABLED=0
 
 usage() {
 	cat >&2 <<'EOF'
-usage: install.sh [--local ./dist/zakop-openwrt-embedded.tar.gz] [--dry-run] [--verbose] [--language en|ru]
+usage: install.sh [--local ARCHIVE.tar.gz] [--dry-run] [--verbose] [--language en|ru]
 EOF
 }
 
@@ -73,9 +82,23 @@ done
 [ "$VERBOSE" -eq 1 ] && set -x
 
 cleanup() {
-	rm -rf "$WORK_DIR"
+	local rc="$?"
+	trap - EXIT
+	trap '' HUP INT TERM
+	set +e
+	if [ -n "$STAGED_FILE" ]; then rm -f "$STAGED_FILE"; fi
+	if [ "$ROLLBACK_PENDING" -eq 1 ]; then
+		if ! rollback_update; then
+			log "rollback incomplete; check service and backups in $INSTALL_ROOT/previous and $ROLLBACK_BIN" >&2
+			exit 1
+		fi
+	fi
+	if [ -n "$ROLLBACK_BIN" ]; then rm -rf "$ROLLBACK_BIN"; fi
+	if [ -n "$INSTALL_ROOT" ]; then rm -rf "$INSTALL_ROOT"; fi
+	exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 die() {
 	echo "zakop install: $*" >&2
@@ -98,6 +121,7 @@ atomic_install() {
 	local mode="${3:-0755}"
 	local tmp="${dest}.zakop-new.$$"
 
+	STAGED_FILE="$tmp"
 	rm -f "$tmp"
 	if ! cp "$src" "$tmp"; then
 		rm -f "$tmp"
@@ -111,6 +135,7 @@ atomic_install() {
 		rm -f "$tmp"
 		die "failed to replace $dest"
 	fi
+	STAGED_FILE=""
 }
 
 need_cmd() {
@@ -240,6 +265,84 @@ detect_arch() {
 	die "unsupported CPU architecture; hints: $(echo "$hints" | tr '\n' ' ')"
 }
 
+extract_archive() {
+	local archive="$1" target="$2" root="$3"
+	# Only materialize the selected binaries in tmpfs. The other targets
+	# and the Xray source bundle are for distribution, not installation.
+	tar -xzf "$archive" -C "$root" \
+		zakop/install.sh zakop/upgrade.sh zakop/uninstall.sh \
+		zakop/zakop-version.txt zakop/zakop-build-flavor.txt \
+		zakop/files "zakop/bin/$target" || return 1
+	[ -x "$root/zakop/bin/$target/zakopd" ] || return 1
+	BUILD_FLAVOR="$(cat "$root/zakop/zakop-build-flavor.txt")" || return 1
+	case "$BUILD_FLAVOR" in
+		xray|network-debug) [ -s "$root/zakop/bin/$target/xray.sha256" ] ;;
+		*) return 1 ;;
+	esac
+}
+
+matches_sha256() {
+	local actual
+	[ -f "$1" ] || return 1
+	actual="$(sha256sum "$1")" || return 1
+	[ "${actual%% *}" = "$2" ]
+}
+
+prepare_xray_core() {
+	local target="$1" raw_sum gz_sum extra tag base asset compressed
+	local bin="$WORK_DIR/bin/$target/xray"
+	local via="${ZAKOP_UPDATE_VIA:-}" outbound="${ZAKOP_UPDATE_OUTBOUND:-}"
+	need_cmd sha256sum
+	read -r raw_sum gz_sum extra < "$bin.sha256" || die "missing Xray checksums"
+	case "$raw_sum$gz_sum$extra" in *[!0-9a-f]*) die "invalid Xray checksums" ;; esac
+	[ "${#raw_sum}" -eq 64 ] && [ "${#gz_sum}" -eq 64 ] && [ -z "$extra" ] || die "invalid Xray checksums"
+	if [ -x "$MANAGED_XRAY" ] && matches_sha256 "$MANAGED_XRAY" "$raw_sum"; then
+		log "reusing verified Xray for $target"
+		XRAY_BIN="$MANAGED_XRAY"
+		return 0
+	fi
+
+	if [ ! -f "$bin" ]; then
+		need_cmd zcat
+		asset="zakop-xray-$target.gz"
+		if [ -n "$LOCAL_ARCHIVE" ] && [ -f "$(dirname "$LOCAL_ARCHIVE")/$asset" ]; then
+			compressed="$(dirname "$LOCAL_ARCHIVE")/$asset"
+			log "using local $asset"
+		else
+			tag="$(cat "$WORK_DIR/zakop-version.txt")"
+			case "$tag" in *-xray) tag="${tag%-xray}" ;; *) die "missing Xray release tag" ;; esac
+			[ "${BUILD_FLAVOR:-}" != network-debug ] || tag="${tag%-network-debug}"
+			case "$tag" in ""|.|..|*[!A-Za-z0-9._-]*) die "invalid Xray release tag" ;; esac
+			base="${ZAKOP_XRAY_BASE_URL:-https://github.com/elllkere/zakop/releases/download/$tag}"
+			compressed="$WORK_DIR/$asset"
+			log "downloading $asset for $tag"
+			# v2.5 passes --local and an expected version for proxied
+			# upgrades, but does not export its UCI route to this script.
+			if [ -n "${ZAKOP_EXPECT_VERSION:-}" ] && [ -n "$LOCAL_ARCHIVE" ]; then
+				[ -n "$via" ] || via="$(uci -q get zakop.main.update_via 2>/dev/null || true)"
+				if [ "$via" = proxy ] && [ -z "$outbound" ]; then
+					outbound="$(uci -q get zakop.main.update_outbound 2>/dev/null || true)"
+				fi
+			fi
+			case "${via:-direct}" in
+				proxy)
+					"${ZAKOP_ZAKOPD_BIN:-/usr/bin/zakopd}" download -url "${base%/}/$asset" \
+						-output "$compressed" -via proxy -outbound "$outbound" ||
+						die "failed to download Xray through the selected proxy"
+					;;
+				direct) download "${base%/}/$asset" "$compressed" ;;
+				*) die "invalid Xray update route" ;;
+			esac
+		fi
+		matches_sha256 "$compressed" "$gz_sum" || die "Xray download checksum mismatch for $target"
+		zcat "$compressed" > "$bin" || die "cannot decompress Xray for $target"
+		if [ "$compressed" = "$WORK_DIR/$asset" ]; then rm -f "$compressed"; fi
+	fi
+	matches_sha256 "$bin" "$raw_sum" || die "Xray binary checksum mismatch for $target"
+	chmod 0755 "$bin"
+	XRAY_BIN="$bin"
+}
+
 download() {
 	local url="$1"
 	local dest="$2"
@@ -259,7 +362,7 @@ download() {
 	fi
 	if command -v wget >/dev/null 2>&1; then
 		attempts="$attempts wget"
-		if wget -T 20 -t 2 -O "$tmp" "$url"; then
+		if wget -T 20 -O "$tmp" "$url"; then
 			mv "$tmp" "$dest"
 			return 0
 		fi
@@ -354,7 +457,6 @@ remove_legacy_neto_cron() {
 }
 
 prepare_legacy_neto_migration() {
-	local old_managed="/usr/libexec/neto/sing-box"
 
 	[ "$LEGACY_NETO_INSTALL" -eq 1 ] || return 0
 	log "legacy neto installation detected; migrating it to zakop"
@@ -396,12 +498,6 @@ prepare_legacy_neto_migration() {
 			/etc/config/zakop
 	fi
 
-	# Keep a compatible managed binary available as a last-resort source when
-	# neither the system package nor the new archive contains sing-box.
-	if singbox_compatible "$old_managed"; then
-		mkdir -p /usr/libexec/zakop
-		atomic_install "$old_managed" "$MANAGED_SINGBOX"
-	fi
 	log "legacy configuration and provider data prepared for zakop"
 }
 
@@ -452,93 +548,6 @@ cleanup_legacy_neto_installation() {
 		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 	fi
 	log "legacy neto files removed after successful zakop startup"
-}
-
-first_version() {
-	sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1
-}
-
-write_singbox_check_config() {
-	local path="$1"
-	cat >"$path" <<'JSON'
-{
-  "dns": {
-    "servers": [
-      { "tag": "local", "type": "udp", "server": "1.1.1.1" },
-      { "tag": "fakeip", "type": "fakeip", "inet4_range": "198.18.0.0/15" }
-    ],
-    "rules": [
-      { "query_type": [ "A", "AAAA" ], "server": "fakeip" }
-    ],
-    "final": "local"
-  },
-  "inbounds": [
-    { "type": "direct", "tag": "dns-in", "listen": "127.0.0.1", "listen_port": 15353 },
-    { "type": "tproxy", "tag": "tproxy-in", "listen": "127.0.0.1", "listen_port": 16001 }
-  ],
-  "outbounds": [
-    { "type": "direct", "tag": "direct" }
-  ],
-  "route": {
-    "rules": [
-      { "protocol": "dns", "action": "hijack-dns" }
-    ],
-    "final": "direct",
-    "default_domain_resolver": "local"
-  }
-}
-JSON
-}
-
-singbox_compatible() {
-	local bin="$1"
-	local check_cfg="$WORK_DIR/sing-box-check.json"
-	local check_log="$WORK_DIR/sing-box-check.log"
-	local ver
-
-	[ -x "$bin" ] || return 1
-	ver="$("$bin" version 2>/dev/null | first_version || true)"
-	if [ -z "$ver" ]; then
-		log "$bin: could not determine sing-box version"
-		return 1
-	fi
-	if ! version_ge "$ver" "$MIN_SINGBOX_VERSION"; then
-		log "$bin: sing-box $ver is older than required $MIN_SINGBOX_VERSION"
-		return 1
-	fi
-
-	write_singbox_check_config "$check_cfg"
-	if ! "$bin" check -c "$check_cfg" >"$check_log" 2>&1; then
-		log "$bin: sing-box $ver compatibility check failed"
-		cat "$check_log" >&2
-		return 1
-	fi
-	return 0
-}
-
-set_selected_singbox_path() {
-	local path="$1"
-	local configured=""
-	if command -v uci >/dev/null 2>&1; then
-		configured="$(uci -q get zakop.main.singbox_bin || true)"
-		[ "$configured" = "$path" ] && return 0
-		# Preserve a working custom binary, but repair stale installer-owned paths
-		# on upgrades and retries after a partially completed installation.
-		case "$configured" in
-			""|/usr/bin/sing-box|"$MANAGED_SINGBOX") ;;
-			*)
-				if singbox_compatible "$configured"; then
-					log "keeping compatible custom sing-box $configured"
-					return 0
-				fi
-				;;
-		esac
-		log "setting singbox_bin to $path"
-		uci set zakop.main.singbox_bin="$path"
-		uci commit zakop
-	else
-		sed -i "s#option singbox_bin .*#option singbox_bin '$path'#" /etc/config/zakop
-	fi
 }
 
 netmask_to_prefix() {
@@ -723,9 +732,107 @@ ensure_lan_subnet_config() {
 	uci commit zakop
 }
 
+remove_luci_assets() {
+	local path
+	# Remove only zakop-owned LuCI namespaces from previous releases. The archive
+	# installs content-versioned paths so the browser requests fresh module URLs.
+	for path in \
+		/www/luci-static/resources/zakop \
+		/www/luci-static/resources/zakop_* \
+		/www/luci-static/resources/zakop-assets \
+		/www/luci-static/resources/view/zakop \
+		/www/luci-static/resources/view/zakop_*
+	do
+		if [ -d "$path" ]; then rm -rf "$path" || return 1; fi
+	done
+}
+
+prepare_rollback() {
+	local path previous="$INSTALL_ROOT/previous"
+	[ "$EXISTING_INSTALL" -eq 1 ] && [ "$LEGACY_NETO_INSTALL" -eq 0 ] || return 0
+
+	# atomic_install replaces the inode. Keep the old binaries on the same
+	# filesystem without copying an entire core to the router's tmpfs.
+	ROLLBACK_BIN="$(mktemp -d /usr/bin/.zakop-rollback.XXXXXX)"
+	ln /usr/bin/zakopd "$ROLLBACK_BIN/zakopd"
+	if [ "$XRAY_BIN" != "$MANAGED_XRAY" ] && { [ -e "$MANAGED_XRAY" ] || [ -L "$MANAGED_XRAY" ]; }; then
+		ln "$MANAGED_XRAY" "$ROLLBACK_BIN/xray"
+	fi
+	# Record only files the installer writes. Keep the old versioned LuCI
+	# directories separately because their names can change with each build.
+	(cd "$WORK_DIR/files" && find etc usr -type f) > "$INSTALL_ROOT/assets"
+	printf '%s\n' usr/share/zakop/install.sh usr/share/zakop/upgrade.sh \
+		usr/share/zakop/uninstall.sh etc/hotplug.d/iface/95-zakop-debug >> "$INSTALL_ROOT/assets"
+	for path in \
+		/www/luci-static/resources/zakop /www/luci-static/resources/zakop_* \
+		/www/luci-static/resources/zakop-assets /www/luci-static/resources/view/zakop \
+		/www/luci-static/resources/view/zakop_*
+	do
+		[ -d "$path" ] || continue
+		printf '%s\n' "${path#/}" >> "$INSTALL_ROOT/assets"
+	done
+	while IFS= read -r path; do
+		[ -e "/$path" ] || [ -L "/$path" ] || continue
+		mkdir -p "$previous/${path%/*}"
+		cp -a "/$path" "$previous/$path"
+	done < "$INSTALL_ROOT/assets"
+	if /etc/init.d/zakop enabled >/dev/null 2>&1; then WAS_ENABLED=1; fi
+	if /etc/init.d/zakop running >/dev/null 2>&1 || [ -n "$(zakop_service_pids)" ]; then WAS_RUNNING=1; fi
+	ROLLBACK_PENDING=1
+}
+
+rollback_update() {
+	local failed=0 path previous="$INSTALL_ROOT/previous"
+	log "update failed; restoring previous zakop installation" >&2
+	if [ "$SERVICE_TOUCHED" -eq 1 ]; then
+		/etc/init.d/zakop stop >/dev/null 2>&1 || true
+	fi
+	# Free space occupied by new binaries before restoring smaller files.
+	if [ "$XRAY_BIN" != "$MANAGED_XRAY" ]; then
+		if [ -e "$ROLLBACK_BIN/xray" ] || [ -L "$ROLLBACK_BIN/xray" ]; then
+			if ! [ "$ROLLBACK_BIN/xray" -ef "$MANAGED_XRAY" ]; then
+				mv -f "$ROLLBACK_BIN/xray" "$MANAGED_XRAY" || failed=1
+			fi
+		else
+			rm -f "$MANAGED_XRAY" || failed=1
+		fi
+	fi
+	if ! [ "$ROLLBACK_BIN/zakopd" -ef /usr/bin/zakopd ]; then
+		mv -f "$ROLLBACK_BIN/zakopd" /usr/bin/zakopd || failed=1
+	fi
+	remove_luci_assets || failed=1
+	while IFS= read -r path; do
+		if [ "$path" = etc/config/zakop ]; then
+			# Never truncate a working UCI file if flash filled up.
+			if ! cmp -s "$previous/$path" "/$path" 2>/dev/null; then
+				cp -a "$previous/$path" "/$path.zakop-old.$$" &&
+					mv -f "/$path.zakop-old.$$" "/$path" || failed=1
+				rm -f "/$path.zakop-old.$$"
+			fi
+		elif [ -e "$previous/$path" ] || [ -L "$previous/$path" ]; then
+			cp -a "$previous/$path" "/$path" || failed=1
+		else
+			rm -f "/$path" || failed=1
+		fi
+	done < "$INSTALL_ROOT/assets"
+	clear_luci_cache
+	[ "$failed" -eq 0 ] || return 1
+	if [ "$SERVICE_TOUCHED" -eq 1 ]; then
+		if [ "$WAS_ENABLED" -eq 1 ]; then
+			/etc/init.d/zakop enable || failed=1
+		else
+			/etc/init.d/zakop disable || failed=1
+		fi
+		if [ "$WAS_RUNNING" -eq 1 ]; then
+			(restart_zakop_safely) || return 1
+		fi
+	fi
+	[ "$failed" -eq 0 ] || return 1
+	log "previous zakop installation restored"
+}
+
 install_files() {
 	local arch="$1"
-	local path
 
 	[ -x "$WORK_DIR/bin/$arch/zakopd" ] || die "archive does not contain zakopd for $arch"
 
@@ -736,24 +843,14 @@ install_files() {
 		rm -f "$WORK_DIR/files/etc/config/zakop"
 	fi
 
-	# Remove only zakop-owned LuCI namespaces from previous releases. The archive
-	# installs content-versioned paths so the browser requests fresh module URLs.
-	for path in \
-		/www/luci-static/resources/zakop \
-		/www/luci-static/resources/zakop_* \
-		/www/luci-static/resources/zakop-assets \
-		/www/luci-static/resources/view/zakop \
-		/www/luci-static/resources/view/zakop_*
-	do
-		[ -d "$path" ] && rm -rf "$path"
-	done
+	remove_luci_assets
 	# Remove an obsolete owned hook when switching archive flavors; a diagnostic
 	# archive installs its version again below. No observer remains on downgrade.
 	rm -f /etc/hotplug.d/iface/95-zakop-debug
 	cp -R "$WORK_DIR/files/." /
 	fix_luci_permissions
 	chmod 0755 /etc/init.d/zakop
-	[ -f /usr/share/zakop/run-sing-box-log.sh ] && chmod 0755 /usr/share/zakop/run-sing-box-log.sh
+	[ -f /usr/share/zakop/run-xray-log.sh ] && chmod 0755 /usr/share/zakop/run-xray-log.sh
 	[ -f /usr/share/zakop/check-version.sh ] && chmod 0755 /usr/share/zakop/check-version.sh
 	if [ -d /usr/share/zakop/providers ]; then
 		for script in /usr/share/zakop/providers/*.sh; do
@@ -765,21 +862,8 @@ install_files() {
 	atomic_install "$WORK_DIR/uninstall.sh" /usr/share/zakop/uninstall.sh
 	atomic_install "$WORK_DIR/upgrade.sh" /usr/share/zakop/upgrade.sh
 
-	if singbox_compatible /usr/bin/sing-box; then
-		log "using compatible system sing-box"
-		set_selected_singbox_path "/usr/bin/sing-box"
-	elif [ -x "$WORK_DIR/bin/$arch/sing-box" ]; then
-		log "installing managed sing-box to $MANAGED_SINGBOX"
-		atomic_install "$WORK_DIR/bin/$arch/sing-box" "$MANAGED_SINGBOX"
-		if ! singbox_compatible "$MANAGED_SINGBOX"; then
-			die "managed sing-box exists but is not compatible"
-		fi
-		set_selected_singbox_path "$MANAGED_SINGBOX"
-	elif singbox_compatible "$MANAGED_SINGBOX"; then
-		log "using migrated managed sing-box"
-		set_selected_singbox_path "$MANAGED_SINGBOX"
-	else
-		die "no compatible system sing-box and no managed sing-box for $arch in archive"
+	if [ "$XRAY_BIN" != "$MANAGED_XRAY" ]; then
+		atomic_install "$XRAY_BIN" "$MANAGED_XRAY"
 	fi
 
 	ensure_lan_subnet_config
@@ -821,12 +905,12 @@ zakop_runtime_ready() {
 		"ip_rule: present" \
 		"local_route: present" \
 		"dns_listener: present" \
-		"fakeip_dns_listener: present" \
 		"real_direct_dns_listener: present" \
 		"real_proxy_dns_listener: present"
 	do
 		printf '%s\n' "$status" | grep -Fqx "$expected" || return 1
 	done
+	printf '%s\n' "$status" | grep -Eq '^fakeip_dns_listener: (present|not_required)$' || return 1
 	# No TProxy inbounds are generated until a custom outbound exists.
 	printf '%s\n' "$status" | grep -Fqx "tproxy_listener: present" ||
 		printf '%s\n' "$status" | grep -Fqx "tproxy_listener: not_required"
@@ -868,6 +952,7 @@ restart_zakop_safely() {
 	attempts=0
 	while [ "$attempts" -lt 15 ]; do
 		if /etc/init.d/zakop running >/dev/null 2>&1 && zakop_runtime_ready; then
+			VERIFIED_STARTS=$((VERIFIED_STARTS + 1))
 			log "service restart verified"
 			return 0
 		fi
@@ -879,6 +964,32 @@ restart_zakop_safely() {
 	/usr/bin/zakopd status >&2 || true
 	/etc/init.d/zakop stop >/dev/null 2>&1 || true
 	die "service did not become ready after update; networking was returned to direct mode"
+}
+
+cleanup_managed_singbox() {
+	local old=/usr/libexec/zakop/sing-box exe
+	# Disabled installations skip readiness. Keep the old core until a
+	# later update verifies both starts. Never follow a configured path.
+	[ "$VERIFIED_STARTS" -eq 2 ] || return 0
+	if [ ! -L /usr/libexec/zakop ] && [ -f "$old" ] && [ ! -L "$old" ] && [ ! "$old" -ef /usr/bin/sing-box ]; then
+		for exe in /proc/[0-9]*/exe; do
+			if [ "$old" -ef "$exe" ]; then
+				log "keeping managed sing-box while it is in use"
+				return 0
+			fi
+		done
+		if rm -f "$old"; then
+			log "removed obsolete managed sing-box"
+		else
+			log "warning: could not remove $old" >&2
+		fi
+	fi
+	# Old runtime JSON may include credentials. Never remove the whole
+	# directory: it also holds the live Xray config and FakeDNS snapshots.
+	if [ ! -L /tmp/zakop ]; then
+		rm -f /tmp/zakop/sing-box.json /tmp/zakop/sing-box.log /tmp/zakop/sing-box-cache.db ||
+			log "warning: could not remove old sing-box runtime files" >&2
+	fi
 }
 
 clear_luci_cache() {
@@ -958,35 +1069,47 @@ if [ "$EXISTING_INSTALL" -eq 0 ]; then
 		nftables-json ip-full ca-bundle curl bind-dig tcpdump \
 		kmod-nft-tproxy kmod-nft-socket kmod-nft-nat || die "failed to install required dependencies"
 
-	if ! pkg_install "$pm" sing-box; then
-		log "system sing-box package was not installed; managed sing-box will be used if present"
-	fi
 else
 	log "existing installation detected; preserving config and skipping package installation"
 fi
 check_runtime_curl
-prepare_legacy_neto_migration
 
 need_cmd tar
-mkdir -p "$WORK_DIR"
+INSTALL_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zakop-install.XXXXXX")"
+WORK_DIR="$INSTALL_ROOT"
 if [ -n "$LOCAL_ARCHIVE" ]; then
 	[ -f "$LOCAL_ARCHIVE" ] || die "local archive not found: $LOCAL_ARCHIVE"
-	cp "$LOCAL_ARCHIVE" "$WORK_DIR/$ARCHIVE_NAME"
+	archive_path="$LOCAL_ARCHIVE"
 else
-	download "$BASE_URL/$ARCHIVE_NAME" "$WORK_DIR/$ARCHIVE_NAME"
+	archive_path="$WORK_DIR/$ARCHIVE_NAME"
+	download "$BASE_URL/$ARCHIVE_NAME" "$archive_path"
 fi
-tar -xzf "$WORK_DIR/$ARCHIVE_NAME" -C "$WORK_DIR"
-if [ -d "$WORK_DIR/zakop" ]; then
-	WORK_DIR="$WORK_DIR/zakop"
-fi
+extract_archive "$archive_path" "$arch" "$INSTALL_ROOT" || die "failed to unpack zakop for $arch"
+WORK_DIR="$INSTALL_ROOT/zakop"
+log "selected $BUILD_FLAVOR build for $arch"
+prepare_xray_core "$arch"
+[ "$("$WORK_DIR/bin/$arch/zakopd" core)" = xray ] &&
+	"$XRAY_BIN" version | grep -q ' zakop-' ||
+	die "incompatible Xray archive"
 
+prepare_legacy_neto_migration
 command -v fw4 >/dev/null 2>&1 || die "firewall4/fw4 is required"
 command -v nft >/dev/null 2>&1 || die "nftables is required"
 command -v ip >/dev/null 2>&1 || die "ip-full is required"
 
+config_path=/etc/config/zakop
+[ -f "$config_path" ] || config_path="$WORK_DIR/files/etc/config/zakop"
+if [ "$(uci -q get zakop.main.enabled || true)" != 0 ]; then
+	"$WORK_DIR/bin/$arch/zakopd" xray-compile -config "$config_path" -out-dir "$WORK_DIR/preflight" &&
+		"$XRAY_BIN" run -test -config "$WORK_DIR/preflight/xray.json" &&
+		nft -c -f "$WORK_DIR/preflight/zakop.nft" ||
+		die "Xray preflight failed before replacing zakop files"
+fi
+prepare_rollback
 install_files "$arch"
 verify_installed_version
 
+SERVICE_TOUCHED=1
 /etc/init.d/zakop enable
 restart_zakop_safely
 if [ "$EXISTING_INSTALL" -eq 1 ]; then
@@ -998,6 +1121,9 @@ if [ "$EXISTING_INSTALL" -eq 1 ]; then
 	sleep 2
 	restart_zakop_safely
 fi
+ROLLBACK_PENDING=0
+cleanup_managed_singbox
+rm -f /usr/share/zakop/run-sing-box-log.sh || log "warning: could not remove old wrapper" >&2
 cleanup_legacy_neto_installation
 
 clear_luci_cache

@@ -1,20 +1,13 @@
 # zakop
 
 `zakop` - policy router для OpenWrt/ImmortalWrt, который принимает routing
-решения до попадания трафика в `sing-box`.
+решения до попадания трафика в `Xray`.
 
 **English version:** [README_EN.md](README_EN.md)
 
-Главная идея: `nftables` решает, какой LAN client и какой destination нужно
-отправить в proxy, а что должно идти `direct`. `sing-box` не получает весь
-трафик подряд и не становится "главным router". Он используется только как:
-
-- владелец `FakeIP` DNS;
-- backend для `TProxy` inbound;
-- executor для proxy outbounds.
-
-Это принципиально отличается от схемы "весь LAN traffic -> sing-box". В zakop
-обычный `direct` traffic остается вне sing-box.
+Для LAN-клиентов `nftables` выбирает трафик по правилам до входа в Xray.
+Прямые соединения обходят ядро. Xray обслуживает DNS и FakeDNS, принимает
+выбранные соединения через TPROXY и отправляет их через заданный прокси.
 
 ## Status
 
@@ -39,32 +32,15 @@
 
 ## Requirements
 
-Минимально:
+- OpenWrt/ImmortalWrt с firewall4, nftables и IPv4 LAN.
+- Сборка Xray из релиза zakop для архитектуры роутера. Установщик выбирает
+  её автоматически и проверяет SHA-256.
+- Свободное место в overlay для zakopd, Xray, LuCI, зависимостей и кешей.
+  При обновлении до проверки запуска одновременно хранятся старые и новые
+  файлы. В `/tmp` нужно место для архива и распаковки выбранной архитектуры.
 
-- OpenWrt/ImmortalWrt с firewall4 / `nftables`;
-- IPv4 LAN;
-- `sing-box` package или compatible `sing-box` binary;
-- 128 MB RAM;
-- 25 MB free flash/overlay после установки зависимостей;
-- 30 MB free `/tmp` на время install/upgrade.
-
-Рекомендуется:
-
-- 256 MB RAM или больше;
-- 40 MB+ free flash/overlay, особенно если `sing-box` ставится как package;
-- router class CPU уровня ARMv7/ARM64/MIPS 24Kc и выше.
-
-Current embedded archive:
-
-- download size: около 7 MB;
-- unpacked install archive in `/tmp`: около 19 MB, потому что внутри binaries
-  для нескольких CPU arch;
-- installed zakop без `sing-box`: около 5 MB flash (`zakopd`, LuCI, scripts,
-  config templates).
-
-На устройствах с 64 MB RAM или 16 MB flash zakop обычно нецелесообразен:
-`sing-box`, LuCI и provider caches быстро съедают запас. Для таких устройств
-лучше использовать более лёгкую схему без `sing-box`.
+До публикации релиза используйте [автономную сборку](docs/XRAY_PREVIEW.md).
+Минимальные требования к памяти для Xray на роутерах ещё проверяются.
 
 ## Install
 
@@ -89,7 +65,7 @@ https://github.com/elllkere/zakop/releases/latest/download/zakop-openwrt-embedde
 Если нужен свой mirror:
 
 ```sh
-ZAKOP_BASE_URL='https://your-host/path' sh -c "$(wget -O- https://raw.githubusercontent.com/elllkere/zakop/main/embedded/install.sh)"
+ZAKOP_BASE_URL='https://your-host/path' ZAKOP_XRAY_BASE_URL='https://your-host/path' sh -c "$(wget -O- https://raw.githubusercontent.com/elllkere/zakop/main/embedded/install.sh)"
 ```
 
 Для локального archive:
@@ -97,6 +73,16 @@ ZAKOP_BASE_URL='https://your-host/path' sh -c "$(wget -O- https://raw.githubuser
 ```sh
 ./embedded/install.sh --local ./dist/zakop-openwrt-embedded.tar.gz
 ```
+
+## Обновление с sing-box
+
+Сохраните прежний архив и копию `/etc/config/zakop` вне роутера. Установщик
+сохраняет конфигурацию и откатывает неудачное обновление. После двух успешных
+запусков Xray удаляется свободная копия `/usr/libexec/zakop/sing-box`.
+Системный пакет остаётся на месте. Чтобы восстановить ранее пропущенные
+настройки, нажмите **Outbounds → Update all** и заново импортируйте
+затронутые ручные ссылки. См. [ограничения и откат](docs/XRAY_PREVIEW.md)
+и [результаты проверок](docs/XRAY_VALIDATION.md).
 
 ## Миграция с neto
 
@@ -113,15 +99,13 @@ provider caches и persistent data. Инструкции для автомати
 /usr/share/zakop/upgrade.sh
 ```
 
-`upgrade.sh` скачивает свежий installer из GitHub raw. Для своего installer URL:
-
-```sh
-ZAKOP_INSTALL_URL='https://your-host/install.sh' /usr/share/zakop/upgrade.sh
-```
+В сборке Xray кнопка обновления в General и `upgrade.sh` используют только
+[релиз zakop для Xray](docs/XRAY_PREVIEW.md). Архив проверяется по SHA-256,
+установщик берётся из этого архива. Пока релиз недоступен, кнопка выключена.
 
 Способ проверки и загрузки релиза настраивается на странице General:
-`update_via=direct|proxy`. Для `proxy` выбирается `update_outbound`; updater
-поднимает временный локальный mixed proxy через выбранный sing-box outbound.
+`update_via=direct|proxy`. Для `proxy` выбирается `update_outbound`.
+Загрузка идёт через временный локальный прокси выбранного ядра.
 Трафик самого роутера при этом не добавляется в nft/TProxy policy.
 
 ## Uninstall
@@ -152,7 +136,7 @@ Uninstall script останавливает service, убирает zakop-owned 
 ```sh
 zakopd check
 zakopd compile
-/usr/libexec/zakop/sing-box check -c /tmp/zakop/sing-box.json
+/usr/libexec/zakop/xray run -test -config /tmp/zakop/xray.json
 /etc/init.d/zakop restart
 zakopd status
 ```
@@ -198,7 +182,7 @@ Client policy:
 
 - `default`: следует `routing_mode`;
 - `proxy`: весь non-reserved TCP/UDP этого client идет в proxy; опциональный
-  `outbound` выбирает custom sing-box outbound для этого client;
+  `outbound` выбирает custom Xray outbound для этого client;
 - `direct`: hard bypass, real DNS only, no FakeIP.
 
 Rule action:
@@ -213,13 +197,13 @@ Rule action:
 DNS chain:
 
 ```text
-LAN DNS -> dnsmasq -> zakopd -> selected local sing-box DNS listener
+LAN DNS -> dnsmasq -> zakopd -> selected local Xray DNS listener
 ```
 
 Packet chain:
 
 ```text
-LAN traffic -> nft decides before sing-box
+LAN traffic -> nft decides before Xray
 ```
 
 `zakopd` не реализует DoH/DoT/DoQ transport. Он только выбирает DNS path:
@@ -229,7 +213,7 @@ LAN traffic -> nft decides before sing-box
 - `real-proxy`;
 - `block`.
 
-`sing-box` делает actual DNS transport: UDP, TCP, DoT, DoH.
+`Xray` делает actual DNS transport: UDP, TCP, DoT, DoH.
 
 Local DNS listeners:
 
@@ -237,9 +221,9 @@ Local DNS listeners:
 - real-direct: `127.0.0.1:15354`
 - real-proxy: `127.0.0.1:15355`
 
-sing-box logs are kept out of OpenWrt `logread` / LuCI System Log. zakop starts
-sing-box through a small wrapper that writes volatile logs to
-`/tmp/zakop/sing-box.log`; LuCI shows it in the `Logs` page. The default path is
+Xray logs are kept out of OpenWrt `logread` / LuCI System Log. zakop starts
+Xray through a small wrapper that writes volatile logs to
+`/tmp/zakop/xray.log`; LuCI shows it in the `Logs` page. The default path is
 under `/tmp` to avoid persistent flash/overlay writes.
 
 Semantics:
@@ -292,8 +276,11 @@ Built-in outbounds:
 - `shadowsocks`
 - `trojan`
 
-Imports/subscriptions создают обычные outbound sections. После import node
-можно выбрать в rule outbound dropdown так же, как manual profile.
+При импорте ссылок и JSON профили появляются в Outbounds. Если вместо
+адреса показана числовая заглушка, например `120:443`, обновите подписку.
+zakop повторит запрос с `User-Agent: Happ/2.0`. У [балансировщика](docs/OUTBOUNDS.md#балансировщики-xray)
+одна карточка. Нажмите на количество серверов, чтобы увидеть адреса
+и резервный выход. У несовместимого профиля доступна кнопка Edit.
 
 Каждый proxy rule использует выбранный у него outbound независимо от других
 rules. Пустых `Auto`/`Select outbound` в outbound selectors нет: новый rule
@@ -316,10 +303,10 @@ config outbound_pool 'main_pool'
 ```
 
 Кнопка `Test latency` на странице Outbounds проверяет все серверы через их
-реальные proxy profiles с помощью URLTest самого sing-box. Результат выводится
+профили Xray. После прогрева измеряется время HTTP-запроса через curl. Результат выводится
 прямо в карточках подключений, лучший доступный сервер подсвечивается.
 Карточки располагаются в несколько колонок; поиск фильтрует их по имени,
-адресу, тегу или протоколу. Кнопка `Проверить` на карточке запускает URLTest
+адресу, тегу или протоколу. Кнопка `Проверить` на карточке запускает проверку
 только для выбранного outbound. Общий тест работает в фоне с ограничением
 до четырёх одновременных проверок: таймаут одного сервера не останавливает
 остальные. Для CLI доступна та же проверка:
@@ -474,6 +461,12 @@ dist/zakop-openwrt-embedded.tar.gz
 
 В archive должен быть top-level directory `zakop/`.
 
+Сборщик также сохраняет копию `dist/zakop-openwrt-xray.tar.gz` для
+обновления ранее установленных версий. Один архив подходит для всех поддерживаемых архитектур OpenWrt. Установщик принимает
+его через `--local` и сам выбирает бинарники для роутера.
+Ядро загружается из того же релиза с проверкой SHA-256. До публикации релиза
+для теста на Cudy TR3000 используйте [автономную сборку](docs/XRAY_PREVIEW.md).
+
 ## Release Checklist
 
 Чтобы install command из README работал с GitHub без отдельного домена:
@@ -486,16 +479,7 @@ GOCACHE=/tmp/zakop-go-cache ./embedded/pack.sh
 ```
 
 2. Создать GitHub Release.
-3. Загрузить asset с точным именем:
-
-```text
-zakop-openwrt-embedded.tar.gz
-```
-
-Installer скачивает именно:
-
-```text
-https://github.com/elllkere/zakop/releases/latest/download/zakop-openwrt-embedded.tar.gz
-```
+3. Загрузить оба имени архива, файлы ядер, исходники, контрольные суммы
+   и файлы версий по инструкции для релиза.
 
 Полный процесс: [docs/RELEASE.md](docs/RELEASE.md).

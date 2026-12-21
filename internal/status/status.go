@@ -13,21 +13,26 @@ import (
 	"github.com/elllkere/zakop/internal/tproxy"
 )
 
-func Summary(cfg config.Config) string {
+func Summary(cfg config.Config, bin string) string {
+	fakeListener := "not_required"
+	if cfg.Main.FakeIPEnabled {
+		fakeListener = listenerStatus(cfg.Main.CoreDNSFakeIPAddr())
+	}
 	realDNSOutbound := strings.TrimSpace(cfg.Main.RealDNSOutbound)
 	if realDNSOutbound == "" {
 		realDNSOutbound = "-"
 	}
 	lines := []string{
 		fmt.Sprintf("enabled: %t", cfg.Main.Enabled),
-		fmt.Sprintf("singbox_bin: %s", cfg.Main.SingBoxBin),
+		"core: xray",
+		fmt.Sprintf("xray_bin: %s", bin),
 		fmt.Sprintf("real_dns_mode: %s", cfg.Main.RealDNSMode),
 		fmt.Sprintf("real_dns_outbound: %s", realDNSOutbound),
 		fmt.Sprintf("real_dns_transport: %s", cfg.Main.DNSUpstream().Protocol),
 		fmt.Sprintf("real_dns_server: %s", cfg.Main.DNSUpstream().Address()),
-		fmt.Sprintf("singbox_dns_fakeip: %s", cfg.Main.SingBoxDNSFakeIPAddr()),
-		fmt.Sprintf("singbox_dns_real_direct: %s", cfg.Main.SingBoxDNSRealDirectAddr()),
-		fmt.Sprintf("singbox_dns_real_proxy: %s", cfg.Main.SingBoxDNSRealProxyAddr()),
+		fmt.Sprintf("core_dns_fakeip: %s", cfg.Main.CoreDNSFakeIPAddr()),
+		fmt.Sprintf("core_dns_real_direct: %s", cfg.Main.CoreDNSRealDirectAddr()),
+		fmt.Sprintf("core_dns_real_proxy: %s", cfg.Main.CoreDNSRealProxyAddr()),
 		fmt.Sprintf("tproxy_port: %d", cfg.Main.TProxyPort),
 		fmt.Sprintf("mark: %s", cfg.Main.Mark),
 		fmt.Sprintf("table: %d", cfg.Main.Table),
@@ -41,9 +46,9 @@ func Summary(cfg config.Config) string {
 		fmt.Sprintf("ip_rule: %s", ipRuleStatus(cfg)),
 		fmt.Sprintf("local_route: %s", localRouteStatus(cfg)),
 		fmt.Sprintf("dns_listener: %s", listenerStatus(cfg.Main.DNSListen)),
-		fmt.Sprintf("fakeip_dns_listener: %s", listenerStatus(cfg.Main.SingBoxDNSFakeIPAddr())),
-		fmt.Sprintf("real_direct_dns_listener: %s", listenerStatus(cfg.Main.SingBoxDNSRealDirectAddr())),
-		fmt.Sprintf("real_proxy_dns_listener: %s", listenerStatus(cfg.Main.SingBoxDNSRealProxyAddr())),
+		fmt.Sprintf("fakeip_dns_listener: %s", fakeListener),
+		fmt.Sprintf("real_direct_dns_listener: %s", listenerStatus(cfg.Main.CoreDNSRealDirectAddr())),
+		fmt.Sprintf("real_proxy_dns_listener: %s", listenerStatus(cfg.Main.CoreDNSRealProxyAddr())),
 		fmt.Sprintf("tproxy_listener: %s", tproxyListenerStatus(cfg, listenerStatus)),
 	}
 	if len(cfg.OutboundPools) > 0 {

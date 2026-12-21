@@ -1,0 +1,49 @@
+--- a/app/observatory/burst/ping.go
++++ b/app/observatory/burst/ping.go
+@@ -7,6 +7,7 @@
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/zakop/probe"
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport/internet/tagged"
+@@ -27,7 +28,16 @@
+ func newDirectPingClient(destination string, timeout time.Duration) *pingClient {
+ 	return &pingClient{
+ 		destination: destination,
+-		httpClient:  &http.Client{Timeout: timeout},
++		httpClient: &http.Client{
++			Timeout: timeout,
++			Transport: &http.Transport{
++				DisableKeepAlives: true,
++				DialContext:       probe.DialContext,
++			},
++			CheckRedirect: func(*http.Request, []*http.Request) error {
++				return http.ErrUseLastResponse
++			},
++		},
+ 	}
+ }
+ 
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -10,6 +10,7 @@
+ 
+ 	"github.com/xtls/xray-core/common/dice"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/zakop/probe"
+ 	"github.com/xtls/xray-core/features/routing"
+ )
+ 
+@@ -280,6 +281,10 @@
+ 		h.Settings.Timeout,
+ 	)
+ 	if _, err := tester.MeasureDelay(h.Settings.HttpMethod); err != nil {
++		if probe.Blocked(err) {
++			errors.LogWarning(h.ctx, "skipping direct connectivity check for a local or reserved address")
++			return true
++		}
+ 		return false
+ 	}
+ 	return true

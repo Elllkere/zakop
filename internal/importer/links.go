@@ -2,9 +2,13 @@ package importer
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -14,65 +18,204 @@ import (
 type Node struct {
 	Outbound config.Outbound
 	Raw      string
+	Ignored  string
 }
 
-func ParseLinks(data string) ([]Node, error) {
-	text := decodeSubscriptionText(strings.TrimSpace(data))
-	var nodes []Node
-	var errs []string
+// Profile keeps transport extensions outside the legacy sing-box UCI format.
+// Never persist the original subscription URI just to retain these fields.
+type Profile struct {
+	Outbound config.Outbound
+	config.XrayOptions
+	Ignored string
+}
 
-	for _, raw := range strings.Split(text, "\n") {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || strings.HasPrefix(raw, "#") {
-			continue
+func StoredProfile(o config.Outbound) Profile {
+	return Profile{Outbound: o, XrayOptions: o.Xray}
+}
+
+func SubscriptionLinks(data string) []string {
+	var links []string
+	for _, line := range strings.Split(SubscriptionText(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "#") && strings.Contains(line, "://") {
+			links = append(links, line)
 		}
-		if !strings.Contains(raw, "://") {
-			continue
-		}
-		node, err := ParseLink(raw)
+	}
+	return links
+}
+
+// ParseWith reports numbered issues without exposing links or credentials.
+func ParseWith(data string, parse func(string) (Node, error)) ([]Node, string, error) {
+	var nodes []Node
+	var issues []string
+	skipped, partial := 0, 0
+	for i, raw := range SubscriptionLinks(data) {
+		node, err := parse(raw)
 		if err != nil {
-			errs = append(errs, err.Error())
+			skipped++
+			if len(issues) < 8 {
+				issues = append(issues, fmt.Sprintf("#%d: %s", i+1, err))
+			}
 			continue
+		}
+		if node.Ignored != "" {
+			partial++
+			if len(issues) < 8 {
+				issues = append(issues, fmt.Sprintf("#%d: ignored %s", i+1, node.Ignored))
+			}
 		}
 		nodes = append(nodes, node)
 	}
-
-	if len(nodes) == 0 {
-		if len(errs) > 0 {
-			return nil, fmt.Errorf("no supported nodes parsed: %s", strings.Join(errs, "; "))
+	var warning string
+	if skipped+partial > 0 {
+		warning = fmt.Sprintf("Skipped %d", skipped)
+		if partial > 0 {
+			warning += fmt.Sprintf(", partially imported %d", partial)
 		}
-		return nil, fmt.Errorf("no supported nodes found")
+		warning += ": " + strings.Join(issues, "; ")
+		if len(nodes) == 0 {
+			return nil, "", fmt.Errorf("no supported nodes parsed. %s", warning)
+		}
 	}
-	return nodes, nil
+	if len(nodes) == 0 {
+		return nil, "", fmt.Errorf("no supported nodes found")
+	}
+	return nodes, warning, nil
 }
 
-func ParseLink(raw string) (Node, error) {
+func ParseProfile(raw string) (Profile, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return Node{}, err
+		return Profile{}, fmt.Errorf("invalid link")
 	}
-
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return Profile{}, fmt.Errorf("invalid query encoding")
+	}
+	for _, key := range []string{"type", "security", "mode", "fm", "finalmask", "finalMask", "quicParams", "extra", "encryption"} {
+		if len(q[key]) > 1 {
+			return Profile{}, fmt.Errorf("duplicate %s parameter", key)
+		}
+	}
 	var out config.Outbound
 	switch strings.ToLower(u.Scheme) {
 	case "vless":
-		out, err = parseVLESS(u)
+		out, err = parseVLESS(u, q)
 	case "hysteria2", "hy2":
-		out, err = parseHysteria2(u)
+		out, err = parseHysteria2(u, q)
 	case "ss":
+		if q.Get("plugin") != "" {
+			return Profile{}, fmt.Errorf("Shadowsocks plugins unsupported")
+		}
 		out, err = parseShadowsocks(raw)
+		if err != nil {
+			return Profile{}, fmt.Errorf("invalid Shadowsocks link")
+		}
 	case "trojan":
-		out, err = parseTrojan(u)
+		out, err = parseTrojan(u, q)
+	case "vmess", "tuic", "wg", "wireguard", "socks", "socks5", "ssr":
+		return Profile{}, fmt.Errorf("unsupported import scheme %s", u.Scheme)
 	default:
-		err = fmt.Errorf("unsupported import scheme %q", u.Scheme)
+		return Profile{}, fmt.Errorf("unsupported import scheme")
 	}
 	if err != nil {
-		return Node{}, fmt.Errorf("%s: %w", schemePrefix(raw), err)
+		return Profile{}, fmt.Errorf("%s: %w", u.Scheme, err)
 	}
-	return Node{Outbound: out, Raw: raw}, nil
+	p := Profile{Outbound: out}
+	p.FinalMask = extensionJSON(takeQuery(q, "fm", "finalmask", "finalMask"))
+	if out.Type == "hysteria2" {
+		if v := takeQuery(q, "quicParams"); v != "" {
+			if p.FinalMask != "" {
+				return Profile{}, fmt.Errorf("conflicting fm and quicParams")
+			}
+			p.FinalMask = `{"quicParams":` + extensionJSON(v) + "}"
+		}
+	}
+	if out.Type != "vless" && out.Type != "trojan" {
+		return finishProfile(p, q)
+	}
+	switch strings.ToLower(takeQuery(q, "security")) {
+	case "", "none", "tls":
+	case "reality":
+		if out.Type != "vless" {
+			return Profile{}, fmt.Errorf("Trojan REALITY import unsupported")
+		}
+	default:
+		return Profile{}, fmt.Errorf("unsupported security")
+	}
+	if header := takeQuery(q, "headerType"); header != "" && header != "none" {
+		return Profile{}, fmt.Errorf("unsupported headerType")
+	}
+	if out.Type == "vless" {
+		p.Encryption = takeQuery(q, "encryption")
+		p.SpiderX, p.MLDSA = takeQuery(q, "spx"), takeQuery(q, "pqv")
+	}
+	p.ECH, p.Pin, p.VerifyName = takeQuery(q, "ech"), takeQuery(q, "pcs"), takeQuery(q, "vcn")
+	if (p.ECH != "" || p.Pin != "" || p.VerifyName != "") && (!out.TLS || out.Reality) {
+		return Profile{}, fmt.Errorf("ech/pcs/vcn require TLS")
+	}
+	if (p.MLDSA != "" || p.SpiderX != "") && !out.Reality {
+		return Profile{}, fmt.Errorf("pqv/spx require REALITY")
+	}
+	p.Mode, p.Authority = takeQuery(q, "mode"), takeQuery(q, "authority")
+	p.Extra = extensionJSON(takeQuery(q, "extra"))
+	switch out.Transport {
+	case "xhttp":
+		p.Host, p.Path = takeQuery(q, "host"), takeQuery(q, "path")
+		switch p.Mode {
+		case "", "auto", "packet-up", "stream-up", "stream-one":
+		default:
+			return Profile{}, fmt.Errorf("invalid XHTTP mode")
+		}
+	case "grpc":
+		if p.Mode != "" && p.Mode != "gun" && p.Mode != "multi" {
+			return Profile{}, fmt.Errorf("invalid gRPC mode")
+		}
+	case "", "tcp", "ws", "http", "httpupgrade", "quic":
+		if p.Mode != "" {
+			return Profile{}, fmt.Errorf("unexpected transport mode")
+		}
+	default:
+		return Profile{}, fmt.Errorf("unsupported transport")
+	}
+	if (p.Extra != "" && out.Transport != "xhttp") || (p.Authority != "" && out.Transport != "grpc") {
+		return Profile{}, fmt.Errorf("unexpected transport parameter (extra/authority)")
+	}
+	return finishProfile(p, q)
 }
 
-func parseVLESS(u *url.URL) (config.Outbound, error) {
+// Report simple extension names, never values, token-like or private keys.
+var optionName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,31}$`)
+var privateOption = regexp.MustCompile(`(?i)secret|token|key|auth|private|pass|uuid|credential|cookie|session|signature`)
+
+func finishProfile(p Profile, q url.Values) (Profile, error) {
+	var ignored []string
+	for key, values := range q {
+		if strings.TrimSpace(strings.Join(values, "")) == "" {
+			continue
+		}
+		switch strings.ToLower(key) {
+		case "pinsha256", "pin_sha256", "pcs", "vcn", "cert", "cert_sha256":
+			return Profile{}, fmt.Errorf("unsupported certificate verification parameter")
+		case "fragment", "fragmentation", "finalmask":
+			return Profile{}, fmt.Errorf("unsupported fragmentation parameter")
+		case "mux", "xudp", "ed", "eh", "mport", "hopinterval", "alpn", "tfo", "flow", "host", "path", "servicename", "sni", "fp", "congestion", "udp", "udp-over-tcp", "support-x25519mlkem768":
+			ignored = append(ignored, strings.ToLower(key))
+		default:
+			if optionName.MatchString(key) && !privateOption.MatchString(key) {
+				ignored = append(ignored, key)
+			} else {
+				ignored = append(ignored, "unknown")
+			}
+		}
+	}
+	sort.Strings(ignored)
+	p.Ignored = strings.Join(slices.Compact(ignored), ", ")
+	return p, nil
+}
+
+func parseVLESS(u *url.URL, q url.Values) (config.Outbound, error) {
 	server, port, err := serverPort(u)
 	if err != nil {
 		return config.Outbound{}, err
@@ -82,7 +225,6 @@ func parseVLESS(u *url.URL) (config.Outbound, error) {
 		return config.Outbound{}, fmt.Errorf("uuid is required")
 	}
 
-	q := u.Query()
 	out := config.Outbound{
 		Enabled:        true,
 		Type:           "vless",
@@ -90,36 +232,45 @@ func parseVLESS(u *url.URL) (config.Outbound, error) {
 		Server:         server,
 		Port:           port,
 		UUID:           uuid,
-		Flow:           firstQuery(q, "flow"),
-		ServerName:     firstQuery(q, "sni", "serverName", "servername", "peer"),
-		PacketEncoding: firstQuery(q, "packetEncoding", "packet_encoding"),
+		Flow:           takeQuery(q, "flow"),
+		ServerName:     takeQuery(q, "sni", "serverName", "servername", "peer"),
+		PacketEncoding: takeQuery(q, "packetEncoding", "packet_encoding"),
 	}
-	security := strings.ToLower(firstQuery(q, "security"))
-	out.TLS = parseBool(firstQuery(q, "tls")) || security == "tls" || security == "reality"
-	out.Reality = parseBool(firstQuery(q, "reality")) || security == "reality"
-	out.RealityPublicKey = firstQuery(q, "pbk", "publicKey", "public_key", "reality_public_key")
-	out.RealityShortID = firstQuery(q, "sid", "shortId", "short_id", "reality_short_id")
-	out.UTLSFingerprint = firstQuery(q, "fp", "fingerprint", "utls", "utls_fingerprint")
-	out.ALPN = splitCSV(firstQuery(q, "alpn"))
-	out.Insecure = parseBool(firstQuery(q, "allowInsecure", "allow_insecure", "insecure"))
+	security := strings.ToLower(strings.TrimSpace(q.Get("security")))
+	out.TLS = parseBool(takeQuery(q, "tls")) || security == "tls" || security == "reality"
+	out.Reality = parseBool(takeQuery(q, "reality")) || security == "reality"
+	if out.Reality {
+		// 3x-ui exports this client hint alongside fp. Xray REALITY has
+		// no separate switch for it. Keep the requested fingerprint.
+		delete(q, "support-x25519mlkem768")
+	}
+	out.RealityPublicKey = takeQuery(q, "pbk", "publicKey", "public_key", "reality_public_key")
+	out.RealityShortID = takeQuery(q, "sid", "shortId", "short_id", "reality_short_id")
+	out.UTLSFingerprint = takeQuery(q, "fp", "fingerprint", "utls", "utls_fingerprint")
+	out.ALPN = splitCSV(takeQuery(q, "alpn"))
+	out.Insecure = parseBool(takeQuery(q, "allowInsecure", "allow_insecure", "insecure"))
 	applyTransport(&out, q)
 	return out, nil
 }
 
-func parseHysteria2(u *url.URL) (config.Outbound, error) {
+func parseHysteria2(u *url.URL, q url.Values) (config.Outbound, error) {
 	server, port, err := serverPort(u)
 	if err != nil {
 		return config.Outbound{}, err
 	}
 	password := strings.TrimSpace(u.User.Username())
 	if password == "" {
-		password = firstQuery(u.Query(), "password", "auth")
+		password = takeQuery(q, "password", "auth")
 	}
 	if password == "" {
 		return config.Outbound{}, fmt.Errorf("password is required")
 	}
 
-	q := u.Query()
+	switch strings.ToLower(takeQuery(q, "security")) {
+	case "", "tls":
+	default:
+		return config.Outbound{}, fmt.Errorf("Hysteria2 requires TLS")
+	}
 	out := config.Outbound{
 		Enabled:              true,
 		Type:                 "hysteria2",
@@ -127,21 +278,29 @@ func parseHysteria2(u *url.URL) (config.Outbound, error) {
 		Server:               server,
 		Port:                 port,
 		Password:             password,
-		ServerName:           firstQuery(q, "sni", "serverName", "servername", "peer"),
-		Insecure:             parseBool(firstQuery(q, "insecure", "allowInsecure", "allow_insecure")),
-		HysteriaObfsType:     firstQuery(q, "obfs", "obfs_type", "obfs-type"),
-		HysteriaObfsPassword: firstQuery(q, "obfs-password", "obfs_password"),
+		ServerName:           takeQuery(q, "sni", "serverName", "servername", "peer"),
+		Insecure:             parseBool(takeQuery(q, "insecure", "allowInsecure", "allow_insecure")),
+		UTLSFingerprint:      takeQuery(q, "fp", "fingerprint", "utls", "utls_fingerprint"),
+		ALPN:                 splitCSV(takeQuery(q, "alpn")),
+		HysteriaObfsType:     takeQuery(q, "obfs", "obfs_type", "obfs-type"),
+		HysteriaObfsPassword: takeQuery(q, "obfs-password", "obfs_password"),
 	}
-	if n, err := atoi(firstQuery(q, "upmbps", "up_mbps")); err == nil {
-		out.HysteriaUpMbps = n
-	}
-	if n, err := atoi(firstQuery(q, "downmbps", "down_mbps")); err == nil {
-		out.HysteriaDownMbps = n
+	for _, rate := range []struct {
+		key, alias string
+		value      *int
+	}{{"upmbps", "up_mbps", &out.HysteriaUpMbps}, {"downmbps", "down_mbps", &out.HysteriaDownMbps}} {
+		if v := takeQuery(q, rate.key, rate.alias); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return config.Outbound{}, fmt.Errorf("invalid Hysteria2 bandwidth")
+			}
+			*rate.value = n
+		}
 	}
 	return out, nil
 }
 
-func parseTrojan(u *url.URL) (config.Outbound, error) {
+func parseTrojan(u *url.URL, q url.Values) (config.Outbound, error) {
 	server, port, err := serverPort(u)
 	if err != nil {
 		return config.Outbound{}, err
@@ -151,8 +310,7 @@ func parseTrojan(u *url.URL) (config.Outbound, error) {
 		return config.Outbound{}, fmt.Errorf("password is required")
 	}
 
-	q := u.Query()
-	security := strings.ToLower(firstQuery(q, "security"))
+	security := strings.ToLower(strings.TrimSpace(q.Get("security")))
 	out := config.Outbound{
 		Enabled:    true,
 		Type:       "trojan",
@@ -161,10 +319,11 @@ func parseTrojan(u *url.URL) (config.Outbound, error) {
 		Port:       port,
 		Password:   password,
 		TLS:        security != "none",
-		ServerName: firstQuery(q, "sni", "serverName", "servername", "peer"),
-		Insecure:   parseBool(firstQuery(q, "allowInsecure", "allow_insecure", "insecure")),
-		ALPN:       splitCSV(firstQuery(q, "alpn")),
+		ServerName: takeQuery(q, "sni", "serverName", "servername", "peer"),
+		Insecure:   parseBool(takeQuery(q, "allowInsecure", "allow_insecure", "insecure")),
+		ALPN:       splitCSV(takeQuery(q, "alpn")),
 	}
+	out.UTLSFingerprint = takeQuery(q, "fp", "fingerprint", "utls", "utls_fingerprint")
 	applyTransport(&out, q)
 	return out, nil
 }
@@ -189,11 +348,14 @@ func parseShadowsocks(raw string) (config.Outbound, error) {
 		if err != nil {
 			return config.Outbound{}, err
 		}
-		userInfo := u.User.String()
-		if decoded, ok := decodeBase64Loose(userInfo); ok && strings.Contains(decoded, ":") {
-			userInfo = decoded
+		// SIP002 allows percent-encoded credentials (including SS2022 keys)
+		// or a single base64-encoded userinfo field.
+		method := u.User.Username()
+		password, ok := u.User.Password()
+		if !ok {
+			decoded, _ := decodeBase64Loose(method)
+			method, password, ok = strings.Cut(decoded, ":")
 		}
-		method, password, ok := strings.Cut(userInfo, ":")
 		if !ok {
 			return config.Outbound{}, fmt.Errorf("method and password are required")
 		}
@@ -243,38 +405,54 @@ func parseShadowsocks(raw string) (config.Outbound, error) {
 }
 
 func applyTransport(out *config.Outbound, q url.Values) {
-	network := strings.ToLower(firstQuery(q, "type", "network", "transport"))
+	network := strings.ToLower(takeQuery(q, "type", "network", "transport"))
 	switch network {
-	case "", "tcp":
-		if network == "tcp" {
+	case "", "tcp", "raw":
+		if network != "" {
 			out.Transport = "tcp"
 		}
 	case "ws", "websocket":
 		out.Transport = "ws"
-		out.WSHost = firstQuery(q, "host")
-		out.WSPath = firstQuery(q, "path")
+		out.WSHost = takeQuery(q, "host")
+		out.WSPath = takeQuery(q, "path")
 	case "grpc":
 		out.Transport = "grpc"
-		out.GRPCServiceName = firstQuery(q, "serviceName", "service_name", "grpc_service_name")
+		out.GRPCServiceName = takeQuery(q, "serviceName", "service_name", "grpc_service_name")
 	case "http":
 		out.Transport = "http"
-		out.HTTPHost = splitCSV(firstQuery(q, "host"))
-		out.HTTPPath = firstQuery(q, "path")
+		out.HTTPHost = splitCSV(takeQuery(q, "host"))
+		out.HTTPPath = takeQuery(q, "path")
 	case "httpupgrade":
 		out.Transport = "httpupgrade"
-		out.HTTPUpgradeHost = firstQuery(q, "host")
-		out.HTTPPath = firstQuery(q, "path")
-	case "quic":
-		out.Transport = "quic"
+		out.HTTPUpgradeHost = takeQuery(q, "host")
+		out.HTTPPath = takeQuery(q, "path")
+	case "xhttp", "splithttp":
+		out.Transport = "xhttp"
+	default:
+		out.Transport = network
 	}
 }
 
-func decodeSubscriptionText(text string) string {
+func extensionJSON(raw string) string {
+	if raw == "" || json.Valid([]byte(raw)) {
+		return raw
+	}
+	if text, err := url.PathUnescape(raw); err == nil && json.Valid([]byte(text)) {
+		return text
+	}
+	if text, ok := decodeBase64Loose(raw); ok && json.Valid([]byte(text)) {
+		return text
+	}
+	return raw
+}
+
+func SubscriptionText(text string) string {
+	text = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "\ufeff"))
 	if strings.Contains(text, "://") {
 		return text
 	}
 	compact := strings.Join(strings.Fields(text), "")
-	if decoded, ok := decodeBase64Loose(compact); ok && strings.Contains(decoded, "://") {
+	if decoded, ok := decodeBase64Loose(compact); ok && (strings.Contains(decoded, "://") || strings.HasPrefix(strings.TrimSpace(decoded), "{") || strings.HasPrefix(strings.TrimSpace(decoded), "[")) {
 		return decoded
 	}
 	return text
@@ -307,6 +485,12 @@ func decodeBase64Loose(s string) (string, bool) {
 	return "", false
 }
 
+// Single decimal tokens are subscription placeholders, not remote hosts.
+func NumericServer(host string) bool {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	return host != "" && strings.Trim(host, "0123456789") == ""
+}
+
 func serverPort(u *url.URL) (string, int, error) {
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
@@ -318,7 +502,7 @@ func serverPort(u *url.URL) (string, int, error) {
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port <= 0 || port > 65535 {
-		return "", 0, fmt.Errorf("invalid port %q", portText)
+		return "", 0, fmt.Errorf("invalid port")
 	}
 	return host, port, nil
 }
@@ -334,9 +518,11 @@ func linkLabel(u *url.URL, fallback string) string {
 	return firstNonEmpty(label, fallback)
 }
 
-func firstQuery(q url.Values, keys ...string) string {
+// Consume only the value actually used so finishProfile can report omissions.
+func takeQuery(q url.Values, keys ...string) string {
 	for _, key := range keys {
 		if value := strings.TrimSpace(q.Get(key)); value != "" {
+			q[key] = q[key][1:]
 			return value
 		}
 	}
@@ -362,13 +548,6 @@ func parseBool(value string) bool {
 	}
 }
 
-func atoi(value string) (int, error) {
-	if strings.TrimSpace(value) == "" {
-		return 0, fmt.Errorf("empty integer")
-	}
-	return strconv.Atoi(value)
-}
-
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -376,11 +555,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func schemePrefix(raw string) string {
-	if i := strings.Index(raw, "://"); i >= 0 {
-		return raw[:i] + "://"
-	}
-	return "import"
 }

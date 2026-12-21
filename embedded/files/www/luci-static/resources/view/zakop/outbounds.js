@@ -11,25 +11,39 @@
 var importPath = '/tmp/zakop-import.txt';
 var _ = zakopI18n.translate;
 
+function importWarning(res, label) {
+	var warning = String(res.stderr || '').trim();
+	if (!warning)
+		return false;
+	zakopUI.notify((label ? label + ' — ' : '') + _('Import warnings') + ' ' + warning, 'warning');
+	return true;
+}
+
 function isReservedTag(tag) {
 	return tag == 'direct' || tag == 'blocked' || tag == 'block' || tag == 'proxy_default';
 }
 
-function allowInsecureConfirm(ev, _section_id, value) {
-	if (value == '1' && !confirm(_('Are you sure to allow insecure TLS?')))
-		ev.target.firstElementChild.checked = null;
+function legacySettings(id) {
+	var keys = [];
+	function get(key) { return uci.get('zakop', id, key); }
+	function enabled(key) { return /^(1|true|yes|on)$/i.test(get(key)); }
+	if (get('import_error'))
+		keys.push('import_error');
+	if (enabled('insecure') || enabled('tls_insecure'))
+		keys.push('insecure', 'tls_insecure');
+	if (enabled('ech') || enabled('tls_ech'))
+		keys.push('ech', 'tls_ech', 'ech_config', 'tls_ech_config', 'ech_config_path', 'tls_ech_config_path');
+	if (Number(get('websocket_early_data')) || get('websocket_early_data_header'))
+		keys.push('websocket_early_data', 'websocket_early_data_header');
+	if (get('packet_encoding') && get('packet_encoding') != 'xudp')
+		keys.push('packet_encoding');
+	return keys;
 }
 
 function dependsTLS(option) {
 	option.depends({ 'type': 'vless', 'tls': '1' });
 	option.depends({ 'type': 'trojan', 'tls': '1' });
 	option.depends('type', 'hysteria2');
-}
-
-function dependsECH(option) {
-	option.depends({ 'type': 'vless', 'tls': '1', 'ech': '1' });
-	option.depends({ 'type': 'trojan', 'tls': '1', 'ech': '1' });
-	option.depends({ 'type': 'hysteria2', 'ech': '1' });
 }
 
 function dependsReality(option) {
@@ -51,7 +65,7 @@ function addProxyOutboundChoices(option) {
 		if (tag == '' || isReservedTag(tag))
 			return;
 
-		if (first == '')
+		if (first == '' && zakopUI.outboundValidation(tag) === true)
 			first = tag;
 		option.value(tag, label || tag);
 	});
@@ -63,6 +77,8 @@ function addProxyOutboundChoices(option) {
 			option.value(tag, _('Pool: %s').format(label || tag));
 	});
 
+	option.validate = function(sid, value) { return zakopUI.outboundValidation(value); };
+	zakopUI.disableUnsupportedChoices(option);
 	option.default = first;
 	option.rmempty = false;
 }
@@ -240,7 +256,7 @@ function normalizeAll() {
 
 return view.extend({
 	load: function() {
-		return uci.load('zakop').then(function() {
+		return zakopUI.loadOutbounds().then(function() {
 			zakopUI.syncRulesTab();
 		});
 	},
@@ -270,7 +286,7 @@ return view.extend({
 			'class': 'cbi-input-textarea',
 			'style': 'width:100%',
 			'rows': 8,
-			'placeholder': 'vless://...\nhysteria2://...\nss://...\ntrojan://...'
+			'placeholder': 'Xray JSON / vless://...\nhysteria2://...\nss://...\ntrojan://...'
 		});
 		var status = E('span', {
 			'style': 'display:none;margin-left:1em'
@@ -336,10 +352,17 @@ return view.extend({
 				if (res.code)
 					throw new Error(res.stderr || res.stdout || _('Import failed'));
 
-				return zakopUI.restart();
-			})
-			.then(function() {
-				window.location.reload();
+				return zakopUI.restart().then(function() {
+					if (!res.stderr)
+						return window.location.reload();
+					ui.showModal(_('Import outbounds'), [
+						E('p', {}, [ _('Import warnings') ]),
+						E('p', {}, [ res.stderr ]),
+						E('div', { 'class': 'right' }, [
+							E('button', { 'class': 'cbi-button', 'click': function() { window.location.reload(); } }, _('Close'))
+						])
+					]);
+				});
 			});
 	},
 
@@ -366,9 +389,10 @@ return view.extend({
 		}).then(function(res) {
 			if (res.code)
 				throw new Error(res.stderr || res.stdout || _('Update failed'));
-			return self.refreshSubscriptions();
-		}).then(function() {
-			zakopUI.notify(_('Subscription "%s" updated.').format(label), 'success');
+			return self.refreshSubscriptions().then(function() { return res; });
+		}).then(function(res) {
+			if (!importWarning(res, label))
+				zakopUI.notify(_('Subscription "%s" updated.').format(label), 'success');
 		}).catch(function(err) {
 			zakopUI.notify(String(err.message || err), 'danger');
 		}).finally(function() {
@@ -392,11 +416,11 @@ return view.extend({
 					throw new Error(_('No subscriptions configured'));
 				return self.runSubscriptionUpdates(names);
 			})
-			.then(function(failures) {
-				if (failures.length)
-					self.showSubscriptionUpdateFailures(failures);
+			.then(function(result) {
+				if (result.failures.length)
+					self.showSubscriptionUpdateFailures(result.failures);
 				return self.refreshSubscriptions().then(function() {
-					if (!failures.length)
+					if (!result.failures.length && !result.warned)
 						zakopUI.notify(_('Subscriptions updated.'), 'success');
 				});
 			})
@@ -414,7 +438,9 @@ return view.extend({
 		var self = this;
 		return zakopUI.restart().finally(function() {
 			uci.unload('zakop');
-			return self.map.load().then(function() { return self.map.reset(); });
+			return zakopUI.loadOutbounds().then(function() {
+				return self.map.load();
+			}).then(function() { return self.map.reset(); });
 		});
 	},
 
@@ -434,7 +460,7 @@ return view.extend({
 	},
 
 	runSubscriptionUpdates: function(names) {
-		var failures = [];
+		var failures = [], warned = false;
 		var self = this;
 		var chain = Promise.resolve();
 
@@ -445,13 +471,15 @@ return view.extend({
 					.then(function(res) {
 						if (res.code)
 							failures.push({ name: name, error: res.stderr || res.stdout || _('Update failed') });
+						else if (importWarning(res, name))
+							warned = true;
 					}, function(err) {
 						failures.push({ name: name, error: err.message || err });
 					});
 			});
 		});
 
-		return chain.then(function() { return failures; });
+		return chain.then(function() { return { failures: failures, warned: warned }; });
 	},
 
 	setSubscriptionUpdateAllButton: function(running, current, total) {
@@ -602,7 +630,7 @@ return view.extend({
 		for (var i = 0; i < buttons.length; i++) {
 			var active = activeTag && buttons[i].getAttribute('data-zakop-latency-row-button') == activeTag;
 
-			buttons[i].disabled = testing ? true : null;
+			buttons[i].disabled = testing || zakopUI.outboundValidation(buttons[i].getAttribute('data-zakop-latency-row-button')) !== true ? true : null;
 			buttons[i].textContent = testing && active ? _('Testing…') : _('Test');
 		}
 	},
@@ -690,6 +718,31 @@ return view.extend({
 		s.anonymous = false;
 		s.addremove = true;
 		s.modaltitle = _('Outbound details');
+		s.addModalOptions = function(section, id) {
+			var type = uci.get('zakop', id, 'type');
+			if (type != 'balancer' && type != 'xray')
+				return;
+			section.children = section.children.filter(function(field) { return field.option == 'label'; });
+			var json = section.option(form.TextValue, 'xray_profile', _('Xray profile (JSON)'),
+				_('Contains server credentials. Only the proxy and balancer settings are imported.'));
+			json.rows = 18;
+			json.rmempty = false;
+			json.cfgvalue = function(sid) {
+				var raw = uci.get('zakop', sid, 'xray_profile');
+				try { return JSON.stringify(JSON.parse(raw), null, 2); }
+				catch (e) { return raw; }
+			};
+			json.validate = function(sid, value) {
+				try {
+					var obj = JSON.parse(value);
+					if (obj && typeof obj == 'object' && !Array.isArray(obj)) return true;
+				} catch (e) {}
+				return _('Expected a JSON object');
+			};
+			json.write = function(sid, value) {
+				uci.set('zakop', sid, 'xray_profile', JSON.stringify(JSON.parse(value)));
+			};
+		};
 		s.renderContents = function() {
 			var node = form.GridSection.prototype.renderContents.apply(this, arguments);
 			self.updateOutboundLatencyResults({ results: [] }, true, node);
@@ -711,7 +764,7 @@ return view.extend({
 				'title': _('Test latency'),
 				'class': 'btn cbi-button cbi-button-neutral',
 				'data-zakop-latency-row-button': tag,
-				'disabled': self.latencyTesting ? true : null,
+				'disabled': self.latencyTesting || zakopUI.outboundValidation(tag) !== true ? true : null,
 				'click': function(ev) {
 					ev.preventDefault();
 					ev.stopPropagation();
@@ -793,6 +846,12 @@ return view.extend({
 		o.value('hysteria2', _('Hysteria2'));
 		o.value('shadowsocks', _('Shadowsocks'));
 		o.value('trojan', _('Trojan'));
+		o.textvalue = function(id) {
+			var type = uci.get('zakop', id, 'type');
+			if (type == 'balancer') return _('Balancer');
+			if (type == 'xray') return 'Xray JSON';
+			return form.ListValue.prototype.textvalue.call(this, id);
+		};
 		o.default = 'vless';
 		o.rmempty = false;
 
@@ -811,6 +870,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.DummyValue, '_latency', _('URLTest delay'));
+		o.modalonly = false;
 		o.textvalue = function(section_id) {
 			return E('span', {
 				'data-zakop-latency-tag': outboundTag(section_id),
@@ -851,6 +911,21 @@ return view.extend({
 		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 
+		o = s.option(form.Flag, '_clear_legacy', _('Remove incompatible settings on save'),
+			_('Clears import errors and incompatible legacy settings. Check the protocol and all fields first.'));
+		o.modalonly = true;
+		o.default = '0';
+		o.render = function(index, id, inTable) {
+			if (!legacySettings(id).length)
+				return E('span', { 'hidden': true });
+			return form.Flag.prototype.render.call(this, index, id, inTable);
+		};
+		o.write = function(id, value) {
+			if (value == '1')
+				legacySettings(id).forEach(function(key) { uci.unset('zakop', id, key); });
+		};
+		o.remove = function() {};
+
 		o = s.option(form.Flag, 'tls', _('TLS'));
 		o.enabled = '1';
 		o.disabled = '0';
@@ -870,13 +945,6 @@ return view.extend({
 		o.rmempty = true;
 		o.modalonly = true;
 
-		o = s.option(form.Flag, 'insecure', _('Allow insecure'));
-		o.enabled = '1';
-		o.disabled = '0';
-		dependsTLS(o);
-		o.onchange = allowInsecureConfirm;
-		o.rmempty = true;
-		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'tls_min_version', _('Minimum TLS version'));
 		o.value('', _('Default'));
@@ -901,22 +969,6 @@ return view.extend({
 		dependsTLS(o);
 		o.modalonly = true;
 
-		o = s.option(form.Flag, 'ech', _('Enable ECH'));
-		o.enabled = '1';
-		o.disabled = '0';
-		dependsTLS(o);
-		o.rmempty = true;
-		o.modalonly = true;
-
-		o = s.option(form.DynamicList, 'ech_config', _('ECH config'));
-		dependsECH(o);
-		o.rmempty = true;
-		o.modalonly = true;
-
-		o = s.option(form.Value, 'ech_config_path', _('ECH config path'));
-		dependsECH(o);
-		o.rmempty = true;
-		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'utls_fingerprint', _('uTLS fingerprint'));
 		o.value('', _('Disable'));
@@ -930,8 +982,7 @@ return view.extend({
 		o.value('random');
 		o.value('randomized');
 		o.value('safari');
-		o.depends({ 'type': 'vless', 'tls': '1' });
-		o.depends({ 'type': 'trojan', 'tls': '1' });
+		dependsTLS(o);
 		o.rmempty = true;
 		o.modalonly = true;
 
@@ -957,22 +1008,50 @@ return view.extend({
 		o = s.option(form.ListValue, 'transport', _('Transport'));
 		o.value('', _('None'));
 		o.value('grpc', _('gRPC'));
-		o.value('http', _('HTTP'));
 		o.value('httpupgrade', _('HTTPUpgrade'));
-		o.value('quic', _('QUIC'));
+		o.value('tcp', 'TCP');
+		o.value('xhttp', 'XHTTP');
 		o.value('ws', _('WebSocket'));
 		o.depends('type', 'vless');
 		o.depends('type', 'trojan');
 		o.rmempty = true;
 		o.modalonly = true;
 
-		o = s.option(form.Value, 'grpc_service_name', _('gRPC service name'));
+		var transportOption = o;
+		o = s.option(form.Value, 'xray_mode', _('XHTTP or gRPC mode'));
+		dependsTransport(o, 'xhttp');
 		dependsTransport(o, 'grpc');
 		o.modalonly = true;
+		o.validate = function(id, value) {
+			var transport = transportOption.formvalue(id);
+			var modes = transport == 'grpc' ? [ 'gun', 'multi' ] : [ 'auto', 'packet-up', 'stream-up', 'stream-one' ];
+			return !value || modes.indexOf(value) >= 0 || modes.join(', ');
+		};
 
-		o = s.option(form.DynamicList, 'http_host', _('Host'));
-		o.datatype = 'hostname';
-		dependsTransport(o, 'http');
+		[
+			[ 'grpc_authority', 'gRPC authority', 'grpc' ],
+			[ 'xhttp_host', 'XHTTP Host', 'xhttp' ],
+			[ 'xhttp_path', 'XHTTP path', 'xhttp' ],
+			[ 'xhttp_extra', 'XHTTP extra (JSON)', 'xhttp' ],
+			[ 'xray_finalmask', 'FinalMask (JSON)' ]
+		].forEach(function(field) {
+			var opt = s.option(form.Value, field[0], field[1]);
+			opt.modalonly = true;
+			if (field[2])
+				dependsTransport(opt, field[2]);
+			if (field[0] == 'xhttp_extra' || field[0] == 'xray_finalmask')
+				opt.validate = function(id, value) {
+					if (!value) return true;
+					try {
+						var obj = JSON.parse(value);
+						if (obj && typeof obj == 'object' && !Array.isArray(obj)) return true;
+					} catch (e) {}
+					return _('Invalid JSON object');
+				};
+		});
+
+		o = s.option(form.Value, 'grpc_service_name', _('gRPC service name'));
+		dependsTransport(o, 'grpc');
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'httpupgrade_host', _('Host'));
@@ -981,15 +1060,7 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'http_path', _('Path'));
-		dependsTransport(o, 'http');
 		dependsTransport(o, 'httpupgrade');
-		o.modalonly = true;
-
-		o = s.option(form.ListValue, 'http_method', _('Method'));
-		o.value('', _('Default'));
-		o.value('GET');
-		o.value('PUT');
-		dependsTransport(o, 'http');
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'ws_host', _('Host'));
@@ -1000,20 +1071,17 @@ return view.extend({
 		dependsTransport(o, 'ws');
 		o.modalonly = true;
 
-		o = s.option(form.Value, 'websocket_early_data', _('Early data'));
-		o.datatype = 'uinteger';
-		o.placeholder = '2048';
-		dependsTransport(o, 'ws');
-		o.modalonly = true;
-
-		o = s.option(form.Value, 'websocket_early_data_header', _('Early data header name'));
-		o.placeholder = 'Sec-WebSocket-Protocol';
-		dependsTransport(o, 'ws');
-		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'packet_encoding', _('Packet encoding'));
 		o.value('', _('none'));
-		o.value('packetaddr', _('packet addr'));
+		// Leave an unsupported stored value untouched until explicitly reset.
+		o.cfgvalue = function(id) {
+			return uci.get('zakop', id, 'packet_encoding') == 'xudp' ? 'xudp' : '';
+		};
+		o.remove = function(id) {
+			if (uci.get('zakop', id, 'packet_encoding') == 'xudp')
+				uci.unset('zakop', id, 'packet_encoding');
+		};
 		o.value('xudp', _('XUDP'));
 		o.depends('type', 'vless');
 		o.modalonly = true;
@@ -1034,18 +1102,22 @@ return view.extend({
 		o.value('aes-256-gcm');
 		o.value('chacha20-ietf-poly1305');
 		o.value('xchacha20-ietf-poly1305');
-		o.value('aes-128-ctr');
-		o.value('aes-192-ctr');
-		o.value('aes-256-ctr');
-		o.value('aes-128-cfb');
-		o.value('aes-192-cfb');
-		o.value('aes-256-cfb');
-		o.value('chacha20');
-		o.value('chacha20-ietf');
-		o.value('rc4-md5');
+		// A legacy method must never be replaced by the first cipher on save.
+		o.value('', _('Choose a supported method'));
+		o.cfgvalue = function(id) {
+			var method = String(uci.get('zakop', id, 'method') || uci.get('zakop', id, 'shadowsocks_encrypt_method') || '').toLowerCase();
+			var aliases = {
+				aead_aes_128_gcm: 'aes-128-gcm', aead_aes_256_gcm: 'aes-256-gcm',
+				aead_chacha20_poly1305: 'chacha20-ietf-poly1305', 'chacha20-poly1305': 'chacha20-ietf-poly1305',
+				aead_xchacha20_poly1305: 'xchacha20-ietf-poly1305', 'xchacha20-poly1305': 'xchacha20-ietf-poly1305'
+			};
+			if (Object.prototype.hasOwnProperty.call(aliases, method))
+				method = aliases[method];
+			return this.keylist.indexOf(method) >= 0 ? method : '';
+		};
 		o.depends('type', 'shadowsocks');
-		o.default = '2022-blake3-aes-128-gcm';
-		o.rmempty = true;
+		o.default = '';
+		o.rmempty = false;
 		o.modalonly = true;
 
 		pool = m.section(form.GridSection, 'outbound_pool', _('Outbound pools'),
@@ -1086,6 +1158,7 @@ return view.extend({
 			if (tag != '' && !isReservedTag(tag))
 				o.value(tag, label || tag);
 		});
+		zakopUI.disableUnsupportedChoices(o);
 		o.textvalue = function(section_id) {
 			return poolPriorityText(section_id);
 		};
@@ -1097,6 +1170,8 @@ return view.extend({
 				return member != '';
 			});
 			for (var i = 0; i < members.length; i++) {
+				if (zakopUI.outboundValidation(members[i]) !== true)
+					return zakopUI.outboundValidation(members[i]);
 				if (!concreteOutboundTagExists(members[i]))
 					return _('Unknown outbound: %s').format(members[i]);
 			}

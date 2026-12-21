@@ -1,8 +1,8 @@
 # zakop
 
-`zakop` is an OpenWrt/ImmortalWrt-first pre-sing-box policy router. Routing
-decisions are made with firewall4/nftables before traffic reaches sing-box.
-sing-box is used only as the FakeIP DNS owner, TProxy inbound backend, and proxy
+`zakop` is an OpenWrt/ImmortalWrt-first policy router. Routing
+decisions are made with firewall4/nftables before traffic reaches Xray.
+Xray is used only as the FakeIP DNS owner, TProxy inbound backend, and proxy
 outbound executor.
 
 Russian README: [README.md](README.md)
@@ -25,7 +25,18 @@ The installer downloads `zakop-openwrt-embedded.tar.gz` from:
 https://github.com/elllkere/zakop/releases/latest/download/
 ```
 
-Override the archive base URL with `ZAKOP_BASE_URL` when using a mirror.
+For mirrors set `ZAKOP_BASE_URL` for the archive and `ZAKOP_XRAY_BASE_URL` for the matching core assets.
+
+When migrating from sing-box, save your previous archive and UCI configuration
+off the router. After two verified Xray starts the installer removes the idle
+zakop-managed binary at `/usr/libexec/zakop/sing-box`. The system package
+stays installed. Use **Outbounds → Update all** and reimport affected manual
+links to recover previously skipped settings. See [migration tests](docs/XRAY_VALIDATION.md).
+
+When a subscription contains numeric placeholders such as `120:443`, zakop
+requests the same URL with `User-Agent: Happ/2.0` over the same route.
+Each Xray balancer appears as a single outbound. Expand the server count
+to see the addresses and fallback. Unsupported entries stay editable.
 
 For migration from the former `neto` namespace, including automatic in-place
 migration and clean reinstall instructions, see
@@ -65,32 +76,28 @@ installed zakop binaries, LuCI files, runtime files, and DNS restore state under
 `/etc/zakop/dnsmasq-state/`. Provider cache under `/etc/zakop/provider-cache/` is
 kept unless `--purge` is used.
 
-For the public GitHub install command to work, upload
-`dist/zakop-openwrt-embedded.tar.gz` as a GitHub Release asset named exactly:
-
-```text
-zakop-openwrt-embedded.tar.gz
-```
+Publish the archives, matching Xray assets, source and version markers
+together as described in [the release guide](docs/RELEASE.md).
 
 ## Core Model
 
 Bad model:
 
 ```text
-LAN all traffic -> sing-box -> direct/proxy
+LAN all traffic -> Xray -> direct/proxy
 ```
 
 zakop model:
 
 ```text
-LAN DNS -> dnsmasq -> zakopd -> selected sing-box DNS listener
-LAN traffic -> nft decides before sing-box
+LAN DNS -> dnsmasq -> zakopd -> selected Xray DNS listener
+LAN traffic -> nft decides before Xray
 ```
 
-Direct/bypass traffic must not enter sing-box.
+Direct/bypass traffic must not enter Xray.
 
 Client `proxy` policy forces non-reserved TCP/UDP from that LAN client through
-zakop and selects a custom sing-box outbound for that client.
+zakop and selects a custom Xray outbound for that client.
 
 Each proxy rule independently uses its selected custom outbound. Outbound
 selectors have no empty `Auto` choice: the first custom outbound is selected
@@ -137,24 +144,11 @@ Not in v1:
 
 ## Requirements
 
-Minimum:
-
-- OpenWrt/ImmortalWrt with firewall4 / nftables
-- IPv4 LAN
-- `sing-box` package or a compatible `sing-box` binary
-- 128 MB RAM
-- 25 MB free flash/overlay after dependencies
-- 30 MB free `/tmp` during install/upgrade
-
-Recommended:
-
-- 256 MB RAM or more
-- 40 MB+ free flash/overlay, especially when installing `sing-box` as a package
-- ARMv7/ARM64/MIPS 24Kc-class router CPU or better
-
-Current embedded archive is about 7 MB compressed and about 19 MB unpacked in
-`/tmp` because it carries `zakopd` binaries for multiple CPU architectures.
-Installed zakop without `sing-box` takes about 5 MB of flash.
+Use OpenWrt or ImmortalWrt with firewall4, nftables and an IPv4 LAN.
+The installer selects the matching checksum-pinned zakop Xray build.
+Allow space for the archive and selected binaries in temporary storage
+and for both versions on the overlay during an upgrade. Minimum memory
+requirements with Xray still need verification on hardware.
 
 ## DNS Semantics
 
@@ -170,8 +164,8 @@ Installed zakop without `sing-box` takes about 5 MB of flash.
 
 ## Logs
 
-sing-box stdout/stderr is not forwarded to OpenWrt `logread` / LuCI System Log.
-zakop writes sing-box process logs to volatile `/tmp/zakop/sing-box.log` and
+Xray stdout/stderr is not forwarded to OpenWrt `logread` / LuCI System Log.
+zakop writes Xray process logs to volatile `/tmp/zakop/xray.log` and
 exposes them on the LuCI `Logs` page. The default path is under `/tmp` to avoid
 persistent flash/overlay writes.
 

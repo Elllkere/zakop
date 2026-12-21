@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MPL-2.0
+package cache
+
+// Visit entries under the LRU lock, oldest first, for ordered restoration.
+// The visitor must not call cache methods or perform file IO.
+func VisitOldestFirst(c Lru, visit func(any, any)) {
+	l := c.(*lru)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for node := l.doubleLinkedlist.Back(); node != nil; node = node.Prev() {
+		e := node.Value.(*lruElement)
+		visit(e.key, e.value)
+	}
+}

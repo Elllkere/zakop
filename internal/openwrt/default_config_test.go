@@ -2,8 +2,6 @@ package openwrt
 
 import (
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -33,9 +31,9 @@ func TestEmbeddedDefaultConfigHasNoSampleClientsOrRules(t *testing.T) {
 		"option real_dns_server '1.1.1.1:53'",
 		"option real_dns_server_name 'cloudflare-dns.com'",
 		"option real_dns_path '/dns-query'",
-		"option singbox_dns_fakeip '127.0.0.1:15353'",
-		"option singbox_dns_real_direct '127.0.0.1:15354'",
-		"option singbox_dns_real_proxy '127.0.0.1:15355'",
+		"option core_dns_fakeip '127.0.0.1:15353'",
+		"option core_dns_real_direct '127.0.0.1:15354'",
+		"option core_dns_real_proxy '127.0.0.1:15355'",
 		"option dns_upstream_preset 'cloudflare'",
 		"option dns_upstream_protocol 'udp'",
 		"option dns_upstream_host '1.1.1.1'",
@@ -68,11 +66,11 @@ func TestInstallerDetectsLANSubnetAndConfiguresLanguage(t *testing.T) {
 		"network_from_ip_prefix",
 		"normalized=\"$(network_from_ip_prefix \"$ipaddr\" \"$prefix\"",
 		"ensure_lan_subnet_config",
-		"chmod 0755 /usr/share/zakop/run-sing-box-log.sh",
+		"chmod 0755 /usr/share/zakop/run-xray-log.sh",
 		"chmod 0755 /usr/share/zakop/check-version.sh",
 		"curl_usable()",
 		"curl -fsSL --connect-timeout 10 --max-time 300 \"$url\" -o \"$tmp\"",
-		"wget -T 20 -t 2 -O \"$tmp\" \"$url\"",
+		"wget -T 20 -O \"$tmp\" \"$url\"",
 		"attempts=\"$attempts broken-curl\"",
 		"check_runtime_curl",
 		"warning: /usr/bin/curl is installed but cannot start",
@@ -131,7 +129,6 @@ func TestInstallerMigratesLegacyNetoOnlyBeforeVerifiedCleanup(t *testing.T) {
 		"s#/usr/libexec/neto/#/usr/libexec/zakop/#g",
 		"s#/etc/neto/#/etc/zakop/#g",
 		"s#/var/lib/neto/providers/#/etc/zakop/provider-cache/#g",
-		"atomic_install \"$old_managed\" \"$MANAGED_SINGBOX\"",
 		"/tmp/neto-install.*",
 		"/tmp/neto-upgrade.*",
 		"/tmp/neto-go-cache",
@@ -188,133 +185,23 @@ func TestUpgradeScriptFallsBackAroundBrokenCurl(t *testing.T) {
 		"curl_usable()",
 		"--check) MODE=\"check\"",
 		"--luci) MODE=\"luci\"",
-		"latest_version()",
-		"zakop-version.txt",
-		"RELEASE_API_URL",
+		"xray_release()",
+		"zakop-xray-release.txt",
 		"status=\"available\"",
 		"printf 'current=%s\\nlatest=%s\\nstatus=%s\\n'",
-		"sh \"$TMP\"",
 		"curl -fsSL --connect-timeout 10 --max-time 300 \"$url\" -o \"$tmp\"",
-		"wget -T 20 -t 2 -O \"$tmp\" \"$url\"",
+		"wget -T 20 -O \"$tmp\" \"$url\"",
 		"attempts=\"$attempts broken-curl\"",
-		"download \"$INSTALL_URL\" \"$TMP\"",
-		"ZAKOP_EXPECT_VERSION=\"$expected\" sh \"$TMP\"",
-		"zakop upgrade: verified installed version $actual",
+		"zakop upgrade: verified installed version $XRAY_VERSION",
 		"UPGRADE_LOG=\"${ZAKOP_UPGRADE_LOG:-/tmp/zakop/upgrade.log}\"",
 		"UPDATE_VIA=\"${ZAKOP_UPDATE_VIA:-}\"",
 		"UPDATE_OUTBOUND=\"${ZAKOP_UPDATE_OUTBOUND:-}\"",
 		"\"$ZAKOPD_BIN\" download -url \"$url\" -output \"$dest\" -via proxy",
-		"download \"$ARCHIVE_URL\" \"$ARCHIVE_TMP\"",
-		"sh \"$TMP\" --local \"$ARCHIVE_TMP\"",
+		"Xray archive checksum mismatch",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("upgrade script missing %q:\n%s", want, s)
 		}
-	}
-}
-
-func TestUpgradeScriptProxyDownloadsInstallerAndArchive(t *testing.T) {
-	dir := t.TempDir()
-	statePath := filepath.Join(dir, "version-state")
-	versionSource := filepath.Join(dir, "latest-version")
-	installerSource := filepath.Join(dir, "installer.sh")
-	archiveSource := filepath.Join(dir, "archive.tar.gz")
-	zakopdPath := filepath.Join(dir, "zakopd")
-	downloadArgsPath := filepath.Join(dir, "download.args")
-	installerArgsPath := filepath.Join(dir, "installer.args")
-	upgradeLogPath := filepath.Join(dir, "upgrade.log")
-
-	for path, data := range map[string]string{
-		statePath:     "v1.0.0\n",
-		versionSource: "v1.0.1\n",
-		archiveSource: "fake archive\n",
-	} {
-		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	installer := `#!/bin/sh
-printf '%s\n' "$@" > "$ZAKOP_FAKE_INSTALLER_ARGS"
-[ "$1" = "--local" ] || exit 20
-[ -s "$2" ] || exit 21
-printf 'v1.0.1\n' > "$ZAKOP_FAKE_VERSION_STATE"
-`
-	if err := os.WriteFile(installerSource, []byte(installer), 0755); err != nil {
-		t.Fatal(err)
-	}
-	fakeZakopd := `#!/bin/sh
-case "$1" in
-version)
-	printf 'zakopd %s\n' "$(cat "$ZAKOP_FAKE_VERSION_STATE")"
-	;;
-download)
-	shift
-	printf '%s\n' "$@" >> "$ZAKOP_FAKE_DOWNLOAD_ARGS"
-	url=''
-	output=''
-	while [ "$#" -gt 0 ]; do
-		case "$1" in
-		-url) url="$2"; shift 2 ;;
-		-output) output="$2"; shift 2 ;;
-		*) shift ;;
-		esac
-	done
-	case "$url" in
-	*zakop-version.txt) cp "$ZAKOP_FAKE_VERSION_SOURCE" "$output" ;;
-	*install.sh) cp "$ZAKOP_FAKE_INSTALLER_SOURCE" "$output" ;;
-	*archive.tar.gz) cp "$ZAKOP_FAKE_ARCHIVE_SOURCE" "$output" ;;
-	*) exit 22 ;;
-	esac
-	;;
-*) exit 23 ;;
-esac
-`
-	if err := os.WriteFile(zakopdPath, []byte(fakeZakopd), 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	cmd := exec.Command("sh", "../../embedded/upgrade.sh")
-	cmd.Env = append(os.Environ(),
-		"TMPDIR="+dir,
-		"ZAKOP_ZAKOPD_BIN="+zakopdPath,
-		"ZAKOP_INSTALL_URL=https://example.test/install.sh",
-		"ZAKOP_VERSION_URL=https://example.test/zakop-version.txt",
-		"ZAKOP_RELEASE_API_URL=https://example.test/release-api",
-		"ZAKOP_ARCHIVE_URL=https://example.test/archive.tar.gz",
-		"ZAKOP_UPDATE_VIA=proxy",
-		"ZAKOP_UPDATE_OUTBOUND=proxy1",
-		"ZAKOP_UPGRADE_LOG="+upgradeLogPath,
-		"ZAKOP_FAKE_VERSION_STATE="+statePath,
-		"ZAKOP_FAKE_VERSION_SOURCE="+versionSource,
-		"ZAKOP_FAKE_INSTALLER_SOURCE="+installerSource,
-		"ZAKOP_FAKE_ARCHIVE_SOURCE="+archiveSource,
-		"ZAKOP_FAKE_DOWNLOAD_ARGS="+downloadArgsPath,
-		"ZAKOP_FAKE_INSTALLER_ARGS="+installerArgsPath,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("proxy upgrade failed: %v\n%s", err, out)
-	}
-	downloadArgs, err := os.ReadFile(downloadArgsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := string(downloadArgs)
-	if strings.Count(args, "-via\nproxy\n") != 3 || strings.Count(args, "-outbound\nproxy1\n") != 3 {
-		t.Fatalf("version, installer, and archive must use selected proxy outbound:\n%s", args)
-	}
-	installerArgs, err := os.ReadFile(installerArgsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(string(installerArgs), "--local\n") {
-		t.Fatalf("proxy upgrade must pass the predownloaded archive to installer:\n%s", installerArgs)
-	}
-	state, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(string(state)) != "v1.0.1" {
-		t.Fatalf("unexpected installed version state: %s", state)
 	}
 }
 
@@ -385,8 +272,8 @@ if [ "$EXISTING_INSTALL" -eq 1 ]; then
 	}
 }
 
-func TestEmbeddedSingBoxLogWrapperIsInstalledAsset(t *testing.T) {
-	path := "../../embedded/files/usr/share/zakop/run-sing-box-log.sh"
+func TestEmbeddedXrayLogWrapperIsInstalledAsset(t *testing.T) {
+	path := "../../embedded/files/usr/share/zakop/run-xray-log.sh"
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -396,14 +283,14 @@ func TestEmbeddedSingBoxLogWrapperIsInstalledAsset(t *testing.T) {
 		t.Fatal(err)
 	}
 	if info.Mode().Perm()&0111 == 0 {
-		t.Fatalf("sing-box log wrapper is not executable: %s", path)
+		t.Fatalf("xray log wrapper is not executable: %s", path)
 	}
 	s := string(data)
 	for _, want := range []string{
 		"#!/bin/sh",
-		"/tmp/zakop/sing-box.log",
+		"/tmp/zakop/xray.log",
 		"tail -c \"$log_keep_bytes\"",
-		"\"$bin\" run -c \"$config\" >> \"$log_file\" 2>&1 &",
+		"\"$bin\" run -config \"$config\" >> \"$log_file\" 2>&1 &",
 		`"$zakopd_bin" ready`,
 	} {
 		if !strings.Contains(s, want) {

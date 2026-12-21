@@ -2,24 +2,24 @@
 
 Этот файл фиксирует project decisions, которые нельзя случайно откатывать.
 
-## D1: zakop Routes Before sing-box
+## D1: zakop Routes Before Xray
 
-Routing decisions происходят в `nftables` до входа traffic в `sing-box`.
+Routing decisions происходят в `nftables` до входа traffic в `Xray`.
 
 Consequences:
 
-- `direct`/bypass traffic must never enter sing-box;
-- sing-box is backend only;
+- `direct`/bypass traffic must never enter Xray;
+- Xray is backend only;
 - nft rules are data-plane policy authority.
 
-## D2: sing-box Owns FakeIP
+## D2: Xray Owns FakeIP
 
-`zakop` не реализует FakeIP allocator в v1. `sing-box` владеет FakeIP и
+`zakop` не реализует FakeIP allocator в v1. `Xray` владеет FakeIP и
 FakeIP-to-domain mapping.
 
 Consequences:
 
-- FakeIP DNS queries идут в sing-box;
+- FakeIP DNS queries идут в Xray;
 - `zakopd` may forward DNS but must not synthesize FakeIP addresses itself.
 
 ## D3: zakopd Is Not a Transparent Proxy
@@ -28,7 +28,7 @@ Consequences:
 
 Consequences:
 
-- TProxy target is sing-box;
+- TProxy target is Xray;
 - `zakopd` manages config, DNS forwarding, nft, status;
 - `zakopd` must not become proxy engine.
 
@@ -53,19 +53,10 @@ Primary distribution is embedded archive + installer, not `.ipk`.
 Installer must auto-detect architecture and never require users to choose binary
 manually.
 
-## D7: Managed sing-box Never Overwrites System sing-box
+## D7: Managed Xray
 
-If system `sing-box` is missing or incompatible, managed sing-box lives at:
-
-```text
-/usr/libexec/zakop/sing-box
-```
-
-Never overwrite:
-
-```text
-/usr/bin/sing-box
-```
+Install the checksum-pinned zakop build at `/usr/libexec/zakop/xray`.
+Leave system binaries alone, including `/usr/bin/sing-box`.
 
 ## D8: Provider Is Data, Rule Is Policy
 
@@ -125,7 +116,7 @@ Consequence:
 
 - AAAA for FakeIP domains must not leak real IPv6 while IPv6 routing is absent.
 
-## D13: DNS Transport Belongs To sing-box
+## D13: DNS Transport Belongs To Xray
 
 `zakopd` is DNS policy layer only. Normal-path DoH/DoT/DoQ clients must not be
 implemented in Go inside `zakopd`.
@@ -134,8 +125,8 @@ Consequences:
 
 - DNS query enters zakopd on `dns_listen`;
 - zakopd selects `fakeip`, `real-direct`, `real-proxy`, or `block`;
-- raw DNS wire query is forwarded to local sing-box DNS listener;
-- sing-box handles UDP/TCP/DoT/DoH transport.
+- raw DNS wire query is forwarded to local Xray DNS listener;
+- Xray handles UDP/TCP/DoT/DoH transport.
 
 ## D14: Mixed Rules Are Two Entry Points, Not AND
 

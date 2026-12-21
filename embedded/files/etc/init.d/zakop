@@ -21,7 +21,19 @@ CRON_END="# zakop subscriptions end"
 
 zakop_reload_dnsmasq() {
 	[ -x /etc/init.d/dnsmasq ] || return 0
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+zakop_wait_dnsmasq() {
+	local port option
+	# procd may return from reload before the replacement has bound its
+	# sockets. Only probe loopback for a resolver using the default bindings.
+	port="$(uci -q get 'dhcp.@dnsmasq[0].port' || true)"
+	[ "$port" != 0 ] || return 0
+	for option in listen_address interface notinterface; do
+		if uci -q get "dhcp.@dnsmasq[0].$option" >/dev/null; then return 0; fi
+	done
+	"$ZAKOPD" ready -dnsmasq-port "${port:-53}" -timeout 10s
 }
 
 zakop_reload_cron() {
@@ -277,12 +289,12 @@ zakop_write_dnsmasq() {
 	fi
 
 	uci -q del_list dhcp.@dnsmasq[0].server="$server" || true
-	uci add_list dhcp.@dnsmasq[0].server="$server" >/dev/null
-	uci set dhcp.@dnsmasq[0].noresolv='1'
-	uci set dhcp.@dnsmasq[0].addsubnet='32'
-	uci commit dhcp
+	uci add_list dhcp.@dnsmasq[0].server="$server" >/dev/null || return 1
+	uci set dhcp.@dnsmasq[0].noresolv='1' || return 1
+	uci set dhcp.@dnsmasq[0].addsubnet='32' || return 1
+	uci commit dhcp || return 1
 	rm -f /tmp/dnsmasq.d/$DNSMASQ_SNIPPET /etc/dnsmasq.d/$DNSMASQ_SNIPPET
-	zakop_reload_dnsmasq
+	zakop_reload_dnsmasq && zakop_wait_dnsmasq
 }
 
 zakop_remove_dnsmasq() {
@@ -328,13 +340,13 @@ zakop_remove_dnsmasq() {
 	zakop_remove_state "$DNSMASQ_ADDSUBNET_STATE" "$DNSMASQ_LEGACY_ADDSUBNET_STATE"
 	uci commit dhcp
 	rm -f /tmp/dnsmasq.d/$DNSMASQ_SNIPPET /etc/dnsmasq.d/$DNSMASQ_SNIPPET
-	zakop_reload_dnsmasq
+	zakop_reload_dnsmasq || true
 }
 
 start_service() {
 	config_load "$CONFIG_NAME"
 
-	local enabled singbox_bin
+	local enabled
 	config_get_bool enabled main enabled 1
 	if [ "$enabled" -ne 1 ]; then
 		# A procd reload falls back to the normal start wrapper. Returning an
@@ -342,25 +354,25 @@ start_service() {
 		stop_service
 		return 0
 	fi
-	config_get singbox_bin main singbox_bin "/usr/libexec/zakop/sing-box"
-
-	"$ZAKOPD" check || return 1
-	"$ZAKOPD" compile || return 1
-	"$singbox_bin" check -c /tmp/zakop/sing-box.json || return 1
+	ZAKOP_PREPARED=0
+	[ "$("$ZAKOPD" core)" = xray ] && "$ZAKOPD" check && "$ZAKOPD" compile || { stop_service; return 1; }
 
 	procd_open_instance zakopd
 	procd_set_param command "$ZAKOPD" run
+	procd_set_param file /etc/config/zakop /tmp/zakop/routing.lua
 	procd_set_param term_timeout 3
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
 
-	procd_open_instance sing-box
-	procd_set_param command /usr/share/zakop/run-sing-box-log.sh "$singbox_bin" /tmp/zakop/sing-box.json
+	procd_open_instance xray
+	procd_set_param command /usr/share/zakop/run-xray-log.sh /usr/libexec/zakop/xray /tmp/zakop/xray.json
+	procd_set_param file /tmp/zakop/xray.json /tmp/zakop/routing.lua
 	procd_set_param term_timeout 3
 	procd_set_param respawn 3600 5 5
 	procd_close_instance
+	ZAKOP_PREPARED=1
 
 	# BEGIN NETWORKDEBUG
 		procd_open_instance network-debug
@@ -378,11 +390,14 @@ service_started() {
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 
+	[ "$ZAKOP_PREPARED" = 1 ] || return 1
 	# Do not expose dnsmasq or LAN policy to half-started local DNS services.
-	# The end-to-end probe covers zakopd and the selected sing-box real-DNS path.
-	"$ZAKOPD" ready -timeout 30s || return 1
-	"$ZAKOPD" apply || return 1
-	zakop_write_dnsmasq
+	# The end-to-end probe covers zakopd and the selected core real-DNS path.
+	if ! "$ZAKOPD" ready -timeout 30s || ! "$ZAKOPD" apply || ! zakop_write_dnsmasq; then
+		stop_service
+		procd_kill "$CONFIG_NAME"
+		return 1
+	fi
 	zakop_write_cron
 }
 

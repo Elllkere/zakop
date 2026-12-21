@@ -27,14 +27,14 @@ return view.extend({
 		return uci.load('zakop').then(function() {
 			zakopUI.syncRulesTab();
 
-			return zakopd([ 'logs', 'sing-box' ]).catch(function(err) {
+			return zakopd([ 'logs', 'xray' ]).catch(function(err) {
 				return err.message || String(err);
 			});
 		});
 	},
 
 	handleRefresh: function() {
-		return zakopd([ 'logs', 'sing-box' ])
+		return zakopd([ 'logs', 'xray' ])
 			.then(L.bind(function(text) {
 				this.logNode.textContent = displayLog(text);
 			}, this))
@@ -45,7 +45,7 @@ return view.extend({
 
 	handleClear: function(button) {
 		button.disabled = true;
-		return fs.exec('/usr/bin/zakopd', [ 'logs', 'sing-box', 'clear' ])
+		return fs.exec('/usr/bin/zakopd', [ 'logs', 'xray', 'clear' ])
 			.then(function(res) {
 				if (res.code)
 					throw new Error(res.stderr || res.stdout || _('Clear failed'));
@@ -95,7 +95,7 @@ return view.extend({
 		}, [ displayLog(logText) ]);
 
 		return E([
-			E('h2', {}, [ _('sing-box Logs') ]),
+			E('h2', {}, [ _('Xray Logs') ]),
 			E('div', { 'class': 'right' }, [
 				refreshButton,
 				' ',

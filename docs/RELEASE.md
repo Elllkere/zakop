@@ -1,144 +1,53 @@
-# Release Process
+# Подготовка GitHub Release
 
-Этот документ описывает, как выпускать новый GitHub Release для `zakop`.
+## Локальная сборка
 
-Версия `zakopd` не хранится в отдельном Go файле. При сборке archive
-`embedded/pack.sh` берет version из git tag через:
-
-```sh
-git describe --tags --always --dirty
-```
-
-и подставляет ее в binary через Go linker:
+В корне репозитория запустите проверки из [TESTING.md](TESTING.md).
+Для сборки укажите планируемый тег без суффикса ядра. Например, для
+кандидата первой версии на Xray выполните
 
 ```sh
--ldflags "-X main.version=$VERSION"
+ZAKOP_VERSION=v3.0.0 ./scripts/prepare-release.sh
+(cd dist/release && sha256sum -c SHA256SUMS)
 ```
 
-Поэтому normal release flow - это git tag + archive upload.
+Команда создаёт комплект в `dist/release/`. Она не создаёт тег и ничего не
+публикует. Сборка из рабочего дерева предназначена для стенда. Для публикации
+workflow повторяет сборку из тега. Суффикс `-xray` добавляется автоматически.
+Сборка для разработчика через `./embedded/pack.sh` использует
+`git describe --tags --always --dirty` и пишет в `dist/`.
 
-## 1. Prepare Worktree
+## Комплект поставки
 
-Проверить, что нет незакоммиченных изменений:
+- `zakop-openwrt-embedded.tar.gz` и идентичный `zakop-openwrt-xray.tar.gz`
+  обслуживают установщик и обновлятор. Их имена нужны обоим поколениям клиентов.
+- `zakop-openwrt-network-debug.tar.gz` содержит дополнительные средства диагностики.
+- Для трёх архивов создаются отдельные файлы `.sha256`. Общий список
+  `SHA256SUMS` включает архивы, пять ядер, исходники и оба маркера.
+- `zakop-xray-linux-*.gz` поставляются для amd64, arm64, armv7, mips и mipsle.
+  Роутер получает одно ядро. Архив содержит SHA-256 сжатого и распакованного файла.
+- `zakop-xray-source.tar.gz` содержит проверенный архив Xray с лицензией,
+  дополнения zakop и сценарий сборки.
+- `zakop-version.txt` нужен старому обновлятору. `zakop-xray-release.txt`
+  содержит версию и SHA-256 универсального архива для текущего обновлятора.
 
-```sh
-git status
-```
+[Автономный архив для Cudy](XRAY_PREVIEW.md) с ядром внутри остаётся
+локальным. Не добавляйте его, файлы подписок или диагностические логи к релизу.
 
-Если изменения есть:
+## Проверки и публикация
 
-```sh
-git add .
-git commit -m "Prepare release vX.Y.Z"
-```
-
-## 2. Create Tag
-
-Для release:
-
-```sh
-git tag vX.Y.Z
-```
-
-Например, для patch release после `v1.0.0`:
-
-```sh
-git tag v1.0.1
-```
-
-Проверить:
-
-```sh
-git tag --list --sort=-version:refname | head
-git describe --tags --always --dirty
-```
-
-## 3. Build Archive
-
-```sh
-GOCACHE=/tmp/zakop-go-cache ./embedded/pack.sh
-./scripts/test-archive.sh
-```
-
-Archive будет здесь:
-
-```text
-dist/zakop-openwrt-embedded.tar.gz
-```
-
-Проверить version внутри binary:
-
-```sh
-tmp="$(mktemp -d)"
-tar -xzf dist/zakop-openwrt-embedded.tar.gz -C "$tmp"
-"$tmp/zakop/bin/linux-amd64/zakopd" version
-rm -rf "$tmp"
-```
-
-Expected:
-
-```text
-zakopd vX.Y.Z
-```
-
-## 4. Push To GitHub
-
-```sh
-git push origin main
-git push origin vX.Y.Z
-```
-
-Или все tags:
-
-```sh
-git push origin --tags
-```
-
-## 5. Publish GitHub Release
-
-На GitHub:
-
-1. Open repository.
-2. Go to Releases.
-3. Draft a new release.
-4. Select tag `vX.Y.Z`.
-5. Release title: `vX.Y.Z`.
-6. Upload asset:
-
-```text
-zakop-openwrt-embedded.tar.gz
-```
-
-7. Publish release.
-
-Installer downloads archive from:
-
-```text
-https://github.com/elllkere/zakop/releases/latest/download/zakop-openwrt-embedded.tar.gz
-```
-
-Поэтому asset name должен быть точно:
-
-```text
-zakop-openwrt-embedded.tar.gz
-```
-
-## Manual Version Override
-
-Если нужно собрать archive без git tag:
-
-```sh
-ZAKOP_VERSION=vX.Y.Z GOCACHE=/tmp/zakop-go-cache ./embedded/pack.sh
-```
-
-Но для public release лучше использовать git tag, чтобы GitHub Release,
-`git describe` и `zakopd version` совпадали.
-
-## Version Source
-
-Текущая release version берется из Git tag на commit, который собирается.
-Проверить локально:
-
-```sh
-git describe --tags --always --dirty
-```
+1. Проверьте [описание релиза](RELEASE_NOTES.md), результаты тестов на
+   OpenWrt, свободное место в overlay и работу обновления с предыдущей версии.
+   Для испытаний используйте отдельное устройство или изолированную ВМ.
+2. Убедитесь, что все исходники, включая `experimental/xray/` и скрипт
+   подготовки, входят в проверенный коммит. Проверьте `git status`.
+3. Для перехода со старого обновлятора установщик в основной ветке должен
+   соответствовать новому архиву. Учитывайте окно между обновлением ветки
+   и выходом релиза. В этот момент используйте локальный комплект.
+4. После одобрения выпуска отправьте целевой тег вида `vX.Y.Z` на GitHub.
+   [Workflow](../.github/workflows/release.yml) запускается по тегу либо
+   вручную для существующего тега. Он выполняет тесты, проверку архивов
+   и интеграционные тесты на собранном Xray, затем публикует файлы.
+   Повторный запуск для опубликованного тега заменяет одноимённые вложения.
+5. Сверьте маркеры и контрольные суммы опубликованных файлов. Проверьте
+   обновление с предыдущей версии и статус установленной версии в LuCI.

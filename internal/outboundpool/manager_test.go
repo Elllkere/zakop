@@ -1,11 +1,9 @@
 package outboundpool
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -69,16 +67,5 @@ func TestCheckKeepsSelectionWhenAllOutboundsFail(t *testing.T) {
 	}
 	if api.selected != "second" || len(api.changes) != 0 {
 		t.Fatalf("selection changed on total failure: selected=%q changes=%v", api.selected, api.changes)
-	}
-}
-
-func TestReadChunked(t *testing.T) {
-	reader := bufio.NewReader(strings.NewReader("5\r\nhello\r\n6\r\n world\r\n0\r\nX-Test: yes\r\n\r\n"))
-	got, err := readChunked(reader, 1024)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "hello world" {
-		t.Fatalf("unexpected chunked body %q", got)
 	}
 }

@@ -35,18 +35,19 @@ func ApplyNodes(nodes []Node, opts ApplyOptions) (int, error) {
 	chunks := parseChunks(string(data))
 	used := collectOutboundTags(chunks)
 	matchedSubscriptionTags := make([]string, len(nodes))
+	slots := make(map[string]int)
 
 	if opts.Replace && strings.TrimSpace(opts.Source) != "" {
 		source := strings.TrimSpace(opts.Source)
 		matchedSubscriptionTags = matchSubscriptionTags(chunks, source, nodes)
-		filtered := chunks[:0]
-		for _, chunk := range chunks {
-			if chunk.Type == "outbound" && chunk.Options["subscription"] == source {
-				continue
+		// Keep matched entries in place. Moving the first outbound to
+		// the end changes the global default and TProxy listener numbering.
+		for i, c := range chunks {
+			if c.Type == "outbound" && c.Options["subscription"] == source {
+				slots[firstNonEmpty(c.Options["tag"], c.Name)] = i
+				chunks[i] = chunk{}
 			}
-			filtered = append(filtered, chunk)
 		}
-		chunks = filtered
 		used = collectOutboundTags(chunks)
 	}
 
@@ -74,7 +75,12 @@ func ApplyNodes(nodes []Node, opts ApplyOptions) (int, error) {
 			outbound.Label = outbound.Tag
 		}
 		used[outbound.Tag] = struct{}{}
-		appended = append(appended, formatOutbound(outbound, opts))
+		section := formatOutbound(outbound, opts, node.Ignored)
+		if idx, ok := slots[matchedSubscriptionTags[i]]; ok && matchedSubscriptionTags[i] != "" {
+			chunks[idx].Text = []string{section}
+		} else {
+			appended = append(appended, section)
+		}
 	}
 
 	if opts.Subscription && opts.Source != "" {
@@ -82,7 +88,7 @@ func ApplyNodes(nodes []Node, opts ApplyOptions) (int, error) {
 		for i := range chunks {
 			if chunks[i].Type == "subscription" && chunks[i].Name == opts.Source {
 				chunks[i].Text = setOption(chunks[i].Text, "last_update", now)
-				chunks[i].Text = setOption(chunks[i].Text, "node_count", strconv.Itoa(len(appended)))
+				chunks[i].Text = setOption(chunks[i].Text, "node_count", strconv.Itoa(len(nodes)))
 				chunks[i].Text = setOption(chunks[i].Text, "last_error", "")
 			}
 		}
@@ -115,7 +121,7 @@ func ApplyNodes(nodes []Node, opts ApplyOptions) (int, error) {
 	if err := os.WriteFile(opts.ConfigPath, []byte(b.String()), 0644); err != nil {
 		return 0, err
 	}
-	return len(appended), nil
+	return len(nodes), nil
 }
 
 type chunk struct {
@@ -169,7 +175,10 @@ func collectOutboundTags(chunks []chunk) map[string]struct{} {
 		"proxy_default":               {},
 	}
 	for _, chunk := range chunks {
-		if chunk.Type != "outbound" {
+		if chunk.Name != "" {
+			used[chunk.Name] = struct{}{}
+		}
+		if chunk.Type != "outbound" && chunk.Type != "outbound_pool" {
 			continue
 		}
 		tag := strings.TrimSpace(firstNonEmpty(chunk.Options["tag"], chunk.Name))
@@ -252,6 +261,9 @@ func matchSubscriptionTags(chunks []chunk, source string, nodes []Node) []string
 // fields. Providers commonly change those during a refresh, while the
 // protocol endpoint plus its credential identifies the same logical node.
 func subscriptionNodeKey(outbound config.Outbound) string {
+	if outbound.Type == "balancer" || NumericServer(outbound.Server) {
+		return "auto\x00" + outbound.Label
+	}
 	server := strings.ToLower(strings.TrimSpace(outbound.Server))
 	key := subscriptionNodeCredentialKey(outbound)
 	if server == "" || key == "" {
@@ -344,13 +356,17 @@ func shortHash(value string) string {
 	return hex.EncodeToString(sum[:])[:10]
 }
 
-func formatOutbound(out config.Outbound, opts ApplyOptions) string {
+func formatOutbound(out config.Outbound, opts ApplyOptions, ignored string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "config outbound %s\n", quote(out.Tag))
 	writeOption(&b, "tag", out.Tag)
 	writeOption(&b, "label", out.Label)
 	writeOption(&b, "type", out.Type)
 	writeOption(&b, "imported", "1")
+	writeOption(&b, "import_checked", "1")
+	writeOption(&b, "import_ignored", ignored)
+	writeOption(&b, "import_error", out.ImportError)
+	writeOption(&b, "xray_profile", out.XrayProfile)
 	if opts.Subscription {
 		writeOption(&b, "subscription", opts.Source)
 	} else if opts.Source != "" {
@@ -376,6 +392,18 @@ func formatOutbound(out config.Outbound, opts ApplyOptions) string {
 	writeOption(&b, "ech_config_path", out.ECHConfigPath)
 	writeOption(&b, "utls_fingerprint", out.UTLSFingerprint)
 	writeOption(&b, "transport", out.Transport)
+	writeOption(&b, "xray_encryption", out.Xray.Encryption)
+	writeOption(&b, "reality_spider_x", out.Xray.SpiderX)
+	writeOption(&b, "reality_mldsa", out.Xray.MLDSA)
+	writeOption(&b, "xray_ech", out.Xray.ECH)
+	writeOption(&b, "xray_pin", out.Xray.Pin)
+	writeOption(&b, "xray_verify_name", out.Xray.VerifyName)
+	writeOption(&b, "xray_mode", out.Xray.Mode)
+	writeOption(&b, "grpc_authority", out.Xray.Authority)
+	writeOption(&b, "xhttp_host", out.Xray.Host)
+	writeOption(&b, "xhttp_path", out.Xray.Path)
+	writeOption(&b, "xhttp_extra", out.Xray.Extra)
+	writeOption(&b, "xray_finalmask", out.Xray.FinalMask)
 	writeOption(&b, "packet_encoding", out.PacketEncoding)
 	writeOption(&b, "grpc_service_name", out.GRPCServiceName)
 	writeList(&b, "http_host", out.HTTPHost)
@@ -417,7 +445,9 @@ func writeBool(b *strings.Builder, name string, value bool) {
 
 func writeList(b *strings.Builder, name string, values []string) {
 	for _, value := range values {
-		writeOption(b, name, value)
+		if strings.TrimSpace(value) != "" {
+			fmt.Fprintf(b, "\tlist %s %s\n", name, quote(value))
+		}
 	}
 }
 
@@ -468,7 +498,7 @@ func splitFields(s string) []string {
 		}
 		switch {
 		case quote != 0:
-			if r == '\\' {
+			if r == '\\' && quote != '\'' {
 				escaped = true
 				inField = true
 				continue
@@ -479,6 +509,8 @@ func splitFields(s string) []string {
 			}
 			b.WriteRune(r)
 			inField = true
+		case r == '\\':
+			escaped = true
 		case r == '\'' || r == '"':
 			quote = r
 			inField = true

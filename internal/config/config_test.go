@@ -1379,10 +1379,14 @@ config rule
 }
 
 func TestParseRejectsCustomDirectOutbound(t *testing.T) {
-	_, err := Parse(`
+	cfg, err := Parse(`
 config outbound 'debug_direct'
 	option type 'direct'
 `)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cfg.Outbounds[0].ValidateFields()
 	if err == nil || !strings.Contains(err.Error(), "unsupported type") {
 		t.Fatalf("got error %v, want unsupported direct outbound", err)
 	}
@@ -1751,7 +1755,11 @@ config outbound 'my_socks'
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Parse(tc.uci)
+			cfg, err := Parse(tc.uci)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cfg.Outbounds[0].ValidateFields()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got error %v, want %q", err, tc.want)
 			}
@@ -1768,4 +1776,14 @@ config outbound 'test_proxy'
 	option port '443'
 	option uuid 'a3482e88-686a-4a58-8126-99c9df64b060'
 `
+}
+
+func TestLegacyDNSListeners(t *testing.T) {
+	data := "config main 'main'\n option singbox_dns '127.0.0.1:12300'\n option singbox_dns_fakeip '127.0.0.1:12301'\n option singbox_dns_real_direct '127.0.0.1:12302'\n option singbox_dns_real_proxy '127.0.0.1:12303'\n"
+	for _, tc := range []struct{ extra, want string }{{"", "127.0.0.1:12301"}, {" option core_dns_fakeip '127.0.0.1:12304'\n", "127.0.0.1:12304"}} {
+		cfg, err := Parse(data + tc.extra)
+		if err != nil || cfg.Main.CoreDNSFakeIPAddr() != tc.want || cfg.Main.CoreDNSRealDirectAddr() != "127.0.0.1:12302" || cfg.Main.CoreDNSRealProxyAddr() != "127.0.0.1:12303" {
+			t.Fatalf("DNS migration failed: %v", err)
+		}
+	}
 }

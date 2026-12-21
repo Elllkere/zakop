@@ -1,7 +1,7 @@
 # Проверка диагностической сборки на NanoPi R2S
 
 Анализ: [NETWORK_AUDIT.md](NETWORK_AUDIT.md). Эта инструкция не утверждает,
-что R2S уже проверен. Runtime проверки nft/sing-box/procd и длительный DNAT
+что R2S уже проверен. Runtime проверки nft/xray/procd и длительный DNAT
 тест ещё должны быть выполнены на тестовом устройстве/подходящей Linux VM.
 
 ## 1. Собрать test build
@@ -44,8 +44,10 @@ zakopd version
 ```
 
 Не использовать обычный online installer для test archive: он скачает release.
-Installer может устанавливать зависимости при их отсутствии. Он не заменяет
-`/usr/bin/sing-box`; версия фактически выбранного sing-box должна быть >=1.12.
+Установщик проверяет SHA-256 ядра. До публикации релиза скопируйте
+рядом с локальным архивом соответствующий файл `zakop-xray-linux-*.gz`.
+Если установленная версия ядра имеет ту же контрольную сумму, она
+используется повторно.
 
 ## 3. Диагностика включается автоматически
 
@@ -64,9 +66,9 @@ Installer может устанавливать зависимости при и
 - Добавляется один procd instance `network-debug`, опрос примерно раз в минуту.
 - ifdown любого logical interface вызывает event snapshot; loopback/другие
   события тоже могут дать snapshot, но не меняют сеть.
-- Wrapper сообщает exit sing-box и DNS-health restart; ручной stop не
+- Wrapper сообщает exit xray и DNS-health restart; ручной stop не
   трактуется как crash.
-- Наблюдатель отмечает missing nft/RPDB/local route/sing-box и новые выбранные
+- Наблюдатель отмечает missing nft/RPDB/local route/xray и новые выбранные
   kernel events. Он ничего не чинит и не перезапускает.
 
 В этом эксперименте не менять одновременно mark/table, offloads, интерфейсы,
@@ -86,7 +88,7 @@ sh /tmp/zakop-test/zakop/diagnostics/router-network-check.sh check
 Ищем `debug_already_marked`, `debug_dnat_marked`, late observation и именованные
 `debug_tproxy_success`, `debug_tcp_attempt`, `debug_udp_attempt`,
 `debug_success_to_proxy_NNNN`. Через минуту появляются `sample-*.txt`.
-`router-network-check.sh check` запускает реальную nft/sing-box validation
+`router-network-check.sh check` запускает реальную nft/xray validation
 через `zakopd check` в отдельном временном output directory и DNS readiness.
 Он не вызывает apply/reload сети.
 
@@ -99,11 +101,11 @@ event snapshots — 4 MiB × 4; суммарно до ~19 MiB плюс врем�
 это сознательное ограничение диагностической нагрузки.
 
 Snapshots: date/uptime/memory/load, process names/PIDs без argv, status/FD
-sing-box и zakopd, CPU/interrupts/softirq, ip link/addr/rules/routes, nft,
+xray и zakopd, CPU/interrupts/softirq, ip link/addr/rules/routes, nft,
 conntrack statistics/count, sockets, ethtool, выбранные сетевые kernel events,
 безопасные routing options и relevant sysctl. Вместо raw `ps/top` с возможными
 паролями в command line — `/proc` process/status/CPU snapshots. Вместо полного
-application `logread`/sing-box.log — фильтр kernel/network events.
+application `logread`/xray.log — фильтр kernel/network events.
 
 Quoted nft strings редактируются; сохраняются фиксированные debug labels и
 имена interfaces, существующих в `/sys/class/net`. Дополнительная информация
@@ -151,15 +153,15 @@ Optional iperf3: на LAN host `iperf3 -s -p 5201`, временный TCP forwa
 ### В отдельной Linux VM: автоматическая регрессия
 
 Только VM/test Linux с root/CAP_NET_ADMIN, iproute2, nft, conntrack, sysctl,
-Python3 и sing-box. Не запускать на production router для создания namespaces.
+Python3 и xray. Не запускать на production router для создания namespaces.
 
 ```sh
 go build -tags networkdebug -o /tmp/zakopd-nettest ./cmd/zakopd
-sudo python3 scripts/test-dnat-netns.py --zakopd /tmp/zakopd-nettest --sing-box /PATH/TO/sing-box --duration 60 --flows 4 --reloads 3
+sudo python3 scripts/test-dnat-netns.py --zakopd /tmp/zakopd-nettest --xray /PATH/TO/xray --duration 60 --flows 4 --reloads 3
 ```
 
 Harness создаёт Internet → router → LAN namespaces и veth, использует
-сгенерированные Zakop nft/JSON и настоящий sing-box. Обычная сеть хоста не
+сгенерированные Zakop nft/JSON и настоящий xray. Обычная сеть хоста не
 перенастраивается. NAT/filter observation table моделирует relevant hooks,
 **но не является запущенным fw4/procd**.
 
@@ -171,7 +173,7 @@ Zakop table для воспроизведения текущего apply gap. Co
 reset/reload. Все созданные namespaces/processes удаляются в finally.
 
 Namespace test в рабочей среде агента **не выполнен**: среда не router и
-ограничивает netlink/netns, sing-box binary отсутствует. Наличие скрипта —
+ограничивает netlink/netns. Наличие скрипта —
 не успешный integration result.
 
 ## 6. Какие counters смотреть
@@ -201,7 +203,7 @@ Namespace test в рабочей среде агента **не выполнен
 ## 7. Обычный real RDP test
 
 1. Записать baseline manual snapshot, время, фактические WAN/LAN dev names,
-   kernel/firmware/sing-box versions. Не публиковать URL профилей.
+   kernel/firmware/xray versions. Не публиковать URL профилей.
 2. Подключиться извне к существующему TCP/3389 forward Windows 11.
 3. Сначала обычная работа, затем контролируемое обновление экрана/передача
    данных; сохранить одинаковую длительность для сравнения.
@@ -261,7 +263,7 @@ logger -t zakop-debug 'remote syslog test'
 ```
 
 Это обычная конфигурация logd, не изменение Zakop. Sing-box stdout/stderr
-по-прежнему остаются только в `/tmp/zakop/sing-box.log`.
+по-прежнему остаются только в `/tmp/zakop/xray.log`.
 Remote syslog передаёт системные сообщения других служб: хранить приватно,
 для обмена отбирать kernel network events. [1]
 

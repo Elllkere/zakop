@@ -1,0 +1,37 @@
+--- a/app/dns/fakedns/fake.go
++++ b/app/dns/fakedns/fake.go
+@@ -15,6 +15,7 @@
+ )
+ 
+ type Holder struct {
++	state      *zakopState
+ 	domainToIP cache.Lru
+ 	ipRange    *net.IPNet
+ 	mu         sync.Mutex
+@@ -49,8 +50,7 @@
+ }
+ 
+ func (fkdns *Holder) Close() error {
+-	// nothing to do for now, just wait GC
+-	return nil
++	return fkdns.saveState(true)
+ }
+ 
+ func NewFakeDNSHolder() (*Holder, error) {
+@@ -90,7 +90,7 @@
+ 	}
+ 	fkdns.domainToIP = cache.NewLru(lruSize)
+ 	fkdns.ipRange = ipRange
+-	return nil
++	return fkdns.restoreState(lruSize)
+ }
+ 
+ // GetFakeIPForDomain checks and generates a fake IP for a domain name
+@@ -123,6 +123,7 @@
+ 		}
+ 	}
+ 	fkdns.domainToIP.Put(domain, ip)
++	fkdns.scheduleSave()
+ 	return []net.Address{ip}
+ }
+ 

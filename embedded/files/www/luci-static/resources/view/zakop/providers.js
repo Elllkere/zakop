@@ -247,7 +247,7 @@ function firstProxyOutboundTag() {
 	uci.sections('zakop', 'outbound', function(section, sid) {
 		var tag = String(section.tag || sid || section['.name'] || '').trim();
 
-		if (first == '' && tag != '' && tag != 'direct' && tag != 'blocked' && tag != 'block' && tag != 'proxy_default')
+		if (first == '' && zakopUI.outboundValidation(tag) === true && tag != '' && tag != 'direct' && tag != 'blocked' && tag != 'block' && tag != 'proxy_default')
 			first = tag;
 	});
 
@@ -297,6 +297,7 @@ function addProxyOutboundChoices(option) {
 			option.value(tag, _('Pool: %s').format(label || tag));
 	});
 
+	zakopUI.disableUnsupportedChoices(option);
 	option.default = first;
 	option.rmempty = false;
 	return first;
@@ -380,7 +381,7 @@ function addProviderPreset(def) {
 
 return view.extend({
 	load: function() {
-		return uci.load('zakop').then(function() {
+		return zakopUI.loadOutbounds().then(function() {
 			zakopUI.syncRulesTab();
 		});
 	},
@@ -693,7 +694,7 @@ return view.extend({
 			if (!proxyOutboundTagExists(value))
 				return _('Create an outbound before selecting proxy update.');
 
-			return true;
+			return zakopUI.outboundValidation(value);
 		};
 		o.modalonly = true;
 

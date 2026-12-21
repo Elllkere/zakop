@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+package conf
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+// A separate outbound is deliberate: stock builds reject this configuration
+// rather than accidentally forwarding the query in clear text.
+type zakopDoH struct {
+	URL string `json:"url"`
+}
+
+func (h *zakopDoH) Build() (proto.Message, error) {
+	u, err := url.Parse(h.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return nil, fmt.Errorf("invalid HTTPS resolver URL")
+	}
+	return wrapperspb.String(h.URL), nil
+}
+
+func init() {
+	common.Must(outboundConfigLoader.cache.RegisterCreator("zakop-doh", func() interface{} { return new(zakopDoH) }))
+	common.Must(common.RegisterConfig((*wrapperspb.StringValue)(nil), func(_ context.Context, msg any) (any, error) {
+		h := &zakopDoH{URL: msg.(*wrapperspb.StringValue).Value}
+		_, err := h.Build()
+		return h, err
+	}))
+}
+
+// One length-prefixed DNS message per local TCP connection, as sent by
+// zakopd. Use Xray's configured dialer (including dialerProxy), while the
+// HTTPS URL supplies the verified server identity, HTTP authority and path.
+func (h *zakopDoH) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+	obs := session.OutboundsFromContext(ctx)
+	target := obs[len(obs)-1].Target
+	if target.Network != xnet.Network_TCP || !target.Address.Family().IsIPv4() {
+		return fmt.Errorf("zakop-doh needs a fixed IPv4/TCP destination")
+	}
+	reader := &buf.BufferedReader{Reader: link.Reader}
+	var length uint16
+	if err := binary.Read(reader, binary.BigEndian, &length); err != nil {
+		return err
+	}
+	if length < 12 {
+		return fmt.Errorf("invalid DNS message")
+	}
+	query := make([]byte, length)
+	if _, err := io.ReadFull(reader, query); err != nil {
+		return err
+	}
+	id := binary.BigEndian.Uint16(query)
+	binary.BigEndian.PutUint16(query, 0)
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.URL, bytes.NewReader(query))
+	if err != nil {
+		return err
+	}
+	const dnsType = "application/dns-message"
+	req.Header.Set("Accept", dnsType)
+	req.Header.Set("Content-Type", dnsType)
+	tr := &http.Transport{
+		DialContext:       func(context.Context, string, string) (net.Conn, error) { return d.Dial(ctx, target) },
+		ForceAttemptHTTP2: true, DisableKeepAlives: true, DisableCompression: true,
+		TLSHandshakeTimeout: 3 * time.Second, MaxResponseHeaderBytes: 16384,
+	}
+	defer tr.CloseIdleConnections()
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if resp.StatusCode != 200 || err != nil || media != dnsType {
+		return fmt.Errorf("invalid DoH response (HTTP %d)", resp.StatusCode)
+	}
+	msg, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if err != nil {
+		return err
+	}
+	if len(msg) < 12 || len(msg) > 65535 || msg[2]&0x80 == 0 || binary.BigEndian.Uint16(msg) != 0 {
+		return fmt.Errorf("invalid DoH message")
+	}
+	binary.BigEndian.PutUint16(msg, id)
+	frame := binary.BigEndian.AppendUint16(nil, uint16(len(msg)))
+	return link.Writer.WriteMultiBuffer(buf.MergeBytes(nil, append(frame, msg...)))
+}

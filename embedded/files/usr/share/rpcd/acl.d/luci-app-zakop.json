@@ -9,11 +9,10 @@
         "/etc/init.d/zakop": [ "exec" ],
         "/usr/bin/zakopd": [ "exec" ],
         "/usr/share/zakop/check-version.sh": [ "exec" ],
-        "/usr/bin/sing-box": [ "exec" ],
-        "/usr/libexec/zakop/sing-box": [ "exec" ],
+        "/usr/libexec/zakop/xray": [ "exec" ],
         "/etc/config/zakop": [ "read" ],
         "/tmp/zakop/zakop.nft": [ "read" ],
-        "/tmp/zakop/sing-box.json": [ "read" ]
+        "/tmp/zakop/xray.json": [ "read" ]
       }
     },
     "write": {

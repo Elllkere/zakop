@@ -2,6 +2,7 @@ package importer
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -73,4 +74,40 @@ func TestParseBase64Subscription(t *testing.T) {
 	if len(nodes) != 2 || nodes[0].Outbound.Type != "trojan" || nodes[1].Outbound.Type != "vless" {
 		t.Fatalf("unexpected nodes: %+v", nodes)
 	}
+}
+
+func TestReportUnsupportedLinks(t *testing.T) {
+	const prefix = "vless://secret@node.example:443?"
+	for _, tc := range []struct{ query, reason string }{
+		{"type=tcp&type=xhttp", "duplicate"}, {"type=private", "transport"}, {"security=private", "security"},
+		{"type=ws&extra=private", "extra"}, {"type=%zz", "encoding"},
+	} {
+		raw := prefix + "type=grpc&mode=gun#OK\n" + prefix + tc.query + "#private"
+		nodes, warning, err := ParseLinksReport(base64.StdEncoding.EncodeToString([]byte(raw)))
+		if err != nil || len(nodes) != 1 || nodes[0].Outbound.Label != "OK" || !strings.Contains(warning, "#2") || !strings.Contains(warning, tc.reason) || strings.Contains(warning, "secret") || strings.Contains(warning, "private") {
+			t.Errorf("%s: wrong result %v, %q, %v", tc.query, nodes, warning, err)
+		}
+	}
+	for _, link := range []string{"vless://secret@host:invalid", prefix + "type=invalid", "ss://secret"} {
+		if _, _, err := ParseLinksReport(link); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("bad error: %v", err)
+		}
+	}
+}
+
+func ParseLinks(data string) ([]Node, error) {
+	nodes, _, err := ParseLinksReport(data)
+	return nodes, err
+}
+
+// ParseLinksReport numbers links after decoding, matching xray-preview -node.
+// Bound job output and never include raw URLs, labels, or credentials.
+func ParseLinksReport(data string) ([]Node, string, error) {
+	return ParseWith(data, ParseLink)
+}
+
+func ParseLink(raw string) (Node, error) {
+	p, err := ParseProfile(raw)
+	p.Outbound.Xray = p.XrayOptions
+	return Node{Outbound: p.Outbound, Raw: raw, Ignored: p.Ignored}, err
 }

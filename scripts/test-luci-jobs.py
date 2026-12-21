@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory(prefix='zakop-luci-test-') as temporary:
     helper = base / 'job.sh'
     helper.write_text(Path('embedded/files/usr/share/zakop/luci-job.sh').read_text()
                       .replace('/tmp/zakop-luci-jobs', str(base / 'jobs'))
+                      .replace('/usr/share/zakop/upgrade.sh', str(worker))
                       .replace('/usr/bin/zakopd', str(worker)))
     helper.chmod(0o755)
 
@@ -39,7 +40,18 @@ with tempfile.TemporaryDirectory(prefix='zakop-luci-test-') as temporary:
     assert direct.stderr == '', direct
     assert run('remove', job).returncode == 0
     assert run('status', job).returncode != 0
+    upgrade = run('start', 'upgrade', timeout=0.75)
+    assert upgrade.returncode == 0, upgrade
+    deadline = time.monotonic() + 5
+    while True:
+        result = run('status-direct', upgrade.stdout.strip())
+        if result.stdout.startswith('exit:'):
+            break
+        assert time.monotonic() < deadline, result
+        time.sleep(0.05)
+    assert result.stdout == 'exit:7\n--luci\n\n__ZAKOP_JOB_STDERR__\ndiagnostic\n', result
     for args in [('start', 'arbitrary'), ('start', 'providers', '../invalid'),
+                 ('start', 'upgrade', '--local'),
                  ('status', 'job.../etc'), ('start', 'latency', '-config')]:
         assert run(*args).returncode != 0, args
 print('LuCI background job checks passed')

@@ -19,6 +19,7 @@ type Proxy struct {
 	RealDirectUpstream  string
 	RealProxyUpstream   string
 	RealDNSMode         string
+	RealUpstreamTCP     bool // Send framed DNS to a local TCP-only listener, including for UDP clients.
 	RoutingMode         string
 	ClientPolicies      map[string]string
 	LANSubnets          []*net.IPNet
@@ -61,9 +62,9 @@ func New(cfg config.Config) Proxy {
 	}
 	return Proxy{
 		Listen:              cfg.Main.DNSListen,
-		FakeUpstream:        cfg.Main.SingBoxDNSFakeIPAddr(),
-		RealDirectUpstream:  cfg.Main.SingBoxDNSRealDirectAddr(),
-		RealProxyUpstream:   cfg.Main.SingBoxDNSRealProxyAddr(),
+		FakeUpstream:        cfg.Main.CoreDNSFakeIPAddr(),
+		RealDirectUpstream:  cfg.Main.CoreDNSRealDirectAddr(),
+		RealProxyUpstream:   cfg.Main.CoreDNSRealProxyAddr(),
 		RealDNSMode:         cfg.Main.RealDNSMode,
 		RoutingMode:         cfg.Main.RoutingMode,
 		ClientPolicies:      clientPolicies,
@@ -189,7 +190,11 @@ func (p Proxy) handleUDP(ctx context.Context, msg []byte, clientIP string) ([]by
 	}
 	defer release()
 
-	resp, err := p.forwardUDP(ctx, stripClientSubnetOption(msg), upstream)
+	forward := p.forwardUDP
+	if p.RealUpstreamTCP && upstream != p.FakeUpstream {
+		forward = p.forwardTCP
+	}
+	resp, err := forward(ctx, stripClientSubnetOption(msg), upstream)
 	if err != nil {
 		return servfailResponse(msg), nil
 	}

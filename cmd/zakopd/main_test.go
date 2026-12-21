@@ -2,10 +2,8 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,24 +47,28 @@ func TestParseOutboundLatencyOptions(t *testing.T) {
 }
 
 func TestParseReadyOptions(t *testing.T) {
-	opts, err := parseReadyOptions([]string{"-config", "/tmp/zakop-test", "-timeout", "7s"})
+	opts, err := parseReadyOptions([]string{"-config", "/tmp/zakop-test", "-timeout", "7s", "-dnsmasq-port", "1053"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts.configPath != "/tmp/zakop-test" || opts.timeout != 7*time.Second {
+	if opts.configPath != "/tmp/zakop-test" || opts.timeout != 7*time.Second || opts.dnsmasqPort != 1053 {
 		t.Fatalf("unexpected ready options: %+v", opts)
+	}
+	if _, err := parseReadyOptions([]string{"-dnsmasq-port", "65536"}); err == nil {
+		t.Fatal("expected invalid dnsmasq port to fail")
 	}
 	if _, err := parseReadyOptions([]string{"-timeout", "0s"}); err == nil {
 		t.Fatal("expected non-positive timeout to fail")
 	}
 }
 
-func TestCommandOutboundsLatencyRequiresSingBox(t *testing.T) {
+func TestCommandOutboundsLatencyRequiresXray(t *testing.T) {
+	useTestXray(t)
+	xrayBin = "/missing/xray"
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "zakop")
 	if err := os.WriteFile(cfgPath, []byte(`
 config main 'main'
-	option singbox_bin '/missing/sing-box'
 
 config outbound 'test_node'
 	option type 'trojan'
@@ -77,29 +79,8 @@ config outbound 'test_node'
 		t.Fatal(err)
 	}
 	err := commandOutboundsLatency(outboundLatencyOptions{configPath: cfgPath})
-	if err == nil || !strings.Contains(err.Error(), "sing-box binary is missing") {
-		t.Fatalf("got %v, want missing sing-box error", err)
-	}
-}
-
-func TestParseOutboundDelay(t *testing.T) {
-	delay, err := parseOutboundDelay([]byte(`{"delay":87}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if delay != 87 {
-		t.Fatalf("got delay %d, want 87", delay)
-	}
-
-	for _, raw := range [][]byte{
-		[]byte(`{"delay":0}`),
-		[]byte(`{"delay":-1}`),
-		[]byte(`{"error":"timeout"}`),
-		[]byte(`not-json`),
-	} {
-		if _, err := parseOutboundDelay(raw); err == nil {
-			t.Fatalf("expected invalid URLTest response error for %q", raw)
-		}
+	if err == nil || !strings.Contains(err.Error(), "/missing/xray") {
+		t.Fatalf("got %v, want missing Xray error", err)
 	}
 }
 
@@ -141,12 +122,13 @@ config main 'main'
 	}
 }
 
-func TestCommandDownloadProxyRequiresSingBox(t *testing.T) {
+func TestCommandDownloadProxyRequiresXray(t *testing.T) {
+	useTestXray(t)
+	xrayBin = "/missing/xray"
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "zakop")
 	if err := os.WriteFile(cfgPath, []byte(`
 config main 'main'
-	option singbox_bin '/missing/sing-box'
 	option update_via 'proxy'
 
 config outbound 'updater'
@@ -162,8 +144,8 @@ config outbound 'updater'
 		rawURL:     "https://example.com/release.tar.gz",
 		outputPath: filepath.Join(dir, "downloaded.tar.gz"),
 	})
-	if err == nil || !strings.Contains(err.Error(), "sing-box binary is missing") {
-		t.Fatalf("got %v, want missing sing-box error", err)
+	if err == nil || !strings.Contains(err.Error(), "/missing/xray") {
+		t.Fatalf("got %v, want missing Xray error", err)
 	}
 }
 
@@ -180,25 +162,12 @@ config main 'main'
 		configPath:        path,
 		outDir:            t.TempDir(),
 		skipRuntimeChecks: true,
-		skipSingBoxCheck:  true,
 	}
 	if err := commandCheck(opts); err != nil {
 		t.Fatalf("disabled check should not require outbound: %v", err)
 	}
 	if err := commandApply(opts); err != nil {
 		t.Fatalf("disabled apply should not require outbound: %v", err)
-	}
-}
-
-func TestValidateGeneratedSingBoxRejectsLegacyRuleSets(t *testing.T) {
-	for _, raw := range []string{
-		`{"route":{"rule_set":[{"tag":"main-user-domains"}]}}`,
-		`{"route":{"rules":[{"rule-set":"main-user-domains"}]}}`,
-		`{"route":{"rule_set":[{"path":"/tmp/sing-box/rulesets/main-user-domains-ruleset.json"}]}}`,
-	} {
-		if err := validateGeneratedSingBox([]byte(raw)); err == nil {
-			t.Fatalf("expected legacy rule-set config to be rejected: %s", raw)
-		}
 	}
 }
 
@@ -395,20 +364,20 @@ config provider 'json_ips'
 	}
 }
 
-func TestCommandLogsSingBoxReadsTailAndClears(t *testing.T) {
+func TestCommandLogsXrayReadsTailAndClears(t *testing.T) {
 	dir := t.TempDir()
-	oldPath := singBoxLogPath
-	singBoxLogPath = filepath.Join(dir, "sing-box.log")
+	oldPath := coreLogPath
+	coreLogPath = filepath.Join(dir, "xray.log")
 	t.Cleanup(func() {
-		singBoxLogPath = oldPath
+		coreLogPath = oldPath
 	})
 
 	line := strings.Repeat("x", 1024) + "\n"
-	if err := os.WriteFile(singBoxLogPath, []byte(strings.Repeat(line, 160)), 0644); err != nil {
+	if err := os.WriteFile(coreLogPath, []byte(strings.Repeat(line, 160)), 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	tail, err := readFileTail(singBoxLogPath, 4<<10)
+	tail, err := readFileTail(coreLogPath, 4<<10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,11 +388,11 @@ func TestCommandLogsSingBoxReadsTailAndClears(t *testing.T) {
 		t.Fatalf("log tail should be capped, got %d bytes", len(tail))
 	}
 
-	if err := os.WriteFile(singBoxLogPath, []byte("current log\n"), 0644); err != nil {
+	if err := os.WriteFile(coreLogPath, []byte("current log\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	out, err := captureStdout(t, func() error {
-		return commandLogs([]string{"sing-box"})
+		return commandLogs([]string{"xray"})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -433,11 +402,11 @@ func TestCommandLogsSingBoxReadsTailAndClears(t *testing.T) {
 	}
 
 	if _, err := captureStdout(t, func() error {
-		return commandLogs([]string{"sing-box", "clear"})
+		return commandLogs([]string{"xray", "clear"})
 	}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(singBoxLogPath)
+	data, err := os.ReadFile(coreLogPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,7 +509,7 @@ config client_rule 'only_phone'
 `), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, nftPath, sbPath, err := compile(options{configPath: cfgPath, outDir: dir})
+	cfg, nftPath, _, err := compile(options{configPath: cfgPath, outDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,38 +539,23 @@ config client_rule 'only_phone'
 	if strings.Contains(text, "set rule4_0002") {
 		t.Fatal("override must reuse the shared rule's CIDR set")
 	}
-	sb, err := os.ReadFile(sbPath)
+	script, err := os.ReadFile(filepath.Join(dir, "routing.lua"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var generated struct {
-		Route struct {
-			Rules []struct {
-				Inbound  []string `json:"inbound"`
-				Sources  []string `json:"source_ip_cidr"`
-				Action   string   `json:"action"`
-				Outbound string   `json:"outbound"`
-				Rules    []struct {
-					Inbound []string `json:"inbound"`
-					Sources []string `json:"source_ip_cidr"`
-					Invert  bool     `json:"invert"`
-				}
-			}
+	last = -1
+	for _, want := range []string{
+		`["client-fakeip-in"]="blocked"`,
+		`["tproxy-0000-in"]="poland"`,
+		`{src="192.168.8.12",tag="other"`,
+		`private.youtube.com`,
+		`{src="192.168.8.13",tag="blocked"`,
+		`{src="",tag="poland"`,
+	} {
+		i := strings.Index(string(script), want)
+		if i <= last {
+			t.Fatalf("missing or out of order %s in %s", want, script)
 		}
-	}
-	if err := json.Unmarshal(sb, &generated); err != nil {
-		t.Fatal(err)
-	}
-	rules := generated.Route.Rules
-	if len(rules) < 10 || rules[0].Outbound != "other" || len(rules[0].Rules) != 2 ||
-		!slices.Equal(rules[0].Rules[0].Sources, []string{"192.168.8.12/32"}) ||
-		!slices.Equal(rules[0].Rules[0].Inbound, []string{"client-fakeip-in"}) ||
-		!rules[0].Rules[1].Invert || rules[1].Action != "reject" ||
-		!slices.Equal(rules[1].Sources, []string{"192.168.8.13/32"}) ||
-		rules[2].Outbound != "poland" || rules[3].Action != "reject" ||
-		!slices.Equal(rules[4].Inbound, []string{"tproxy-0000-in"}) ||
-		!slices.Equal(rules[4].Sources, []string{"192.168.8.12/32", "192.168.8.13/32"}) ||
-		rules[4].Outbound != "poland" || rules[6].Action != "sniff" {
-		t.Fatalf("unexpected scoped FakeIP and packet routes: %s", sb)
+		last = i
 	}
 }

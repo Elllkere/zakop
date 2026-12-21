@@ -1,11 +1,11 @@
 #!/bin/sh
 
-bin="${1:-/usr/libexec/zakop/sing-box}"
-config="${2:-/tmp/zakop/sing-box.json}"
+bin="${1:-/usr/libexec/zakop/xray}"
+config="${2:-/tmp/zakop/xray.json}"
 zakopd_bin="${ZAKOP_ZAKOPD:-/usr/bin/zakopd}"
-log_file="${ZAKOP_SINGBOX_LOG:-/tmp/zakop/sing-box.log}"
-log_max_bytes="${ZAKOP_SINGBOX_LOG_MAX_BYTES:-524288}"
-log_keep_bytes="${ZAKOP_SINGBOX_LOG_KEEP_BYTES:-262144}"
+log_file="${ZAKOP_XRAY_LOG:-/tmp/zakop/xray.log}"
+log_max_bytes="${ZAKOP_XRAY_LOG_MAX_BYTES:-524288}"
+log_keep_bytes="${ZAKOP_XRAY_LOG_KEEP_BYTES:-262144}"
 health_grace="${ZAKOP_DNS_HEALTH_GRACE_SECONDS:-30}"
 health_interval="${ZAKOP_DNS_HEALTH_INTERVAL_SECONDS:-10}"
 health_failures_max="${ZAKOP_DNS_HEALTH_FAILURES:-3}"
@@ -13,6 +13,7 @@ health_timeout="${ZAKOP_DNS_HEALTH_TIMEOUT_SECONDS:-3}"
 log_dir="${log_file%/*}"
 child_pid=""
 log_enabled=0
+export ZAKOP_XRAY_CACHE_DIR="${ZAKOP_XRAY_CACHE_DIR:-/tmp/zakop/xray-fakedns}"
 
 # BEGIN NETWORKDEBUG
 debug_snapshot() {
@@ -69,12 +70,12 @@ log_message() {
 	printf "%s zakop: %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$log_file"
 }
 
-start_singbox() {
-	log_message "starting sing-box"
+start_core() {
+	log_message "starting xray"
 	if [ "$log_enabled" -eq 1 ]; then
-		"$bin" run -c "$config" >> "$log_file" 2>&1 &
+		"$bin" run -config "$config" >> "$log_file" 2>&1 &
 	else
-		"$bin" run -c "$config" >/dev/null 2>&1 &
+		"$bin" run -config "$config" >/dev/null 2>&1 &
 	fi
 	child_pid=$!
 }
@@ -119,11 +120,11 @@ if mkdir -p "$log_dir" 2>/dev/null && touch "$log_file" 2>/dev/null; then
 fi
 
 while :; do
-	start_singbox
+	start_core
 	if ! wait_with_child "$health_grace"; then
 		wait "$child_pid"
 		# BEGIN NETWORKDEBUG
-		debug_snapshot singbox-exit "$?"
+		debug_snapshot xray-exit "$?"
 		# END NETWORKDEBUG
 		exit $?
 	fi
@@ -139,7 +140,7 @@ while :; do
 				# BEGIN NETWORKDEBUG
 				debug_snapshot dns-health
 				# END NETWORKDEBUG
-				log_message "real DNS health check failed $health_failures times; restarting sing-box"
+				log_message "real DNS health check failed $health_failures times; restarting xray"
 				restart_for_health=1
 				kill "$child_pid" 2>/dev/null || true
 				wait "$child_pid" 2>/dev/null || true
@@ -157,7 +158,7 @@ while :; do
 
 	wait "$child_pid"
 	# BEGIN NETWORKDEBUG
-	debug_snapshot singbox-exit "$?"
+	debug_snapshot xray-exit "$?"
 	# END NETWORKDEBUG
 	exit $?
 done

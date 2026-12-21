@@ -2,6 +2,7 @@
 'require baseclass';
 'require form';
 'require uci';
+'require zakop.ui as zakopUI';
 'require zakop.i18n as zakopI18n';
 
 var _ = zakopI18n.translate;
@@ -32,7 +33,7 @@ function firstOutboundTag() {
 	uci.sections('zakop', 'outbound', function(section, sid) {
 		var tag = String(section.tag || sid || section['.name'] || '').trim();
 
-		if (first == '' && tag != '' && tag != 'direct' && tag != 'blocked' && tag != 'block' && tag != 'proxy_default')
+		if (first == '' && zakopUI.outboundValidation(tag) === true && tag != '' && tag != 'direct' && tag != 'blocked' && tag != 'block' && tag != 'proxy_default')
 			first = tag;
 	});
 
@@ -72,7 +73,7 @@ function addOutboundChoices(option) {
 		if (tag == '' || tag == 'direct' || tag == 'blocked' || tag == 'block' || tag == 'proxy_default')
 			return;
 
-		if (first == '')
+		if (first == '' && zakopUI.outboundValidation(tag) === true)
 			first = tag;
 		option.value(tag, label || tag);
 	});
@@ -84,6 +85,7 @@ function addOutboundChoices(option) {
 			option.value(tag, _('Pool: %s').format(label || tag));
 	});
 
+	zakopUI.disableUnsupportedChoices(option);
 	option.default = first;
 	return first;
 }
@@ -391,7 +393,7 @@ function addRuleOptions(s, addFields) {
 		if (!outboundTagExists(value))
 			return _('Create an outbound before adding a proxy rule.');
 
-		return true;
+		return zakopUI.outboundValidation(value);
 	};
 	o.editable = true;
 

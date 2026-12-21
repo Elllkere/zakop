@@ -41,6 +41,37 @@ config rule 'spotify'
 	option outbound 'sub1_existing'
 `
 
+func TestPartialImportReport(t *testing.T) {
+	const links = "trojan://auth@node.test:443?type=ws&host=edge.test&path=%2Fs&mux=1&token-private=secret#ok\n" +
+		"hy2://auth@node.test:443?pinSHA256=private\nvmess://hidden"
+	nodes, warning, err := ParseLinksReport(links)
+	if err != nil || len(nodes) != 1 || nodes[0].Ignored != "mux, unknown" {
+		t.Fatalf("unexpected import result %v, %q", err, warning)
+	}
+	for _, want := range []string{"Skipped 2", "partially imported 1", "#1: ignored mux", "certificate", "vmess"} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("missing %q in %q", want, warning)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "uci")
+	if err := os.WriteFile(path, []byte("config main 'main'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyNodes(nodes, ApplyOptions{ConfigPath: path, Source: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), `option import_ignored "mux, unknown"`) ||
+		!strings.Contains(string(data), `option import_checked "1"`) {
+		t.Fatal("missing import diagnostics")
+	}
+	for _, token := range []string{"private", "secret", "hidden", "trojan://"} {
+		if strings.Contains(warning+string(data), token) {
+			t.Fatal("raw parameter or URI leaked")
+		}
+	}
+}
+
 func TestApplyManualNodesAppendsOutbounds(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "zakop")
 	if err := os.WriteFile(path, []byte(`
@@ -347,7 +378,7 @@ func TestApplySubscriptionAddressChangePreservesPoolAndRule(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(cfg.Outbounds) != 2 || cfg.Outbounds[1].Tag != "sub1_existing" || cfg.Outbounds[1].Server != "198.51.100.2" {
+				if len(cfg.Outbounds) != 2 || cfg.Outbounds[0].Tag != "sub1_existing" || cfg.Outbounds[0].Server != "198.51.100.2" {
 					t.Fatalf("address change did not update the existing node: %+v", cfg.Outbounds)
 				}
 				if len(cfg.OutboundPools) != 1 || strings.Join(cfg.OutboundPools[0].Outbounds, ",") != "sub1_existing,backup" {
@@ -452,10 +483,10 @@ config outbound 'manual'
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Outbounds) != 4 || cfg.Outbounds[3].Tag != "sub1_existing" || cfg.Outbounds[3].Server != "198.51.100.2" {
+	if len(cfg.Outbounds) != 4 || cfg.Outbounds[0].Tag != "sub1_existing" || cfg.Outbounds[0].Server != "198.51.100.2" {
 		t.Fatalf("matching reused another source's tag or lost a node: %+v", cfg.Outbounds)
 	}
-	if cfg.Outbounds[1].Tag != "sub2_existing" || cfg.Outbounds[2].Tag != "manual" {
+	if cfg.Outbounds[1].Tag != "backup" || cfg.Outbounds[2].Tag != "sub2_existing" || cfg.Outbounds[3].Tag != "manual" {
 		t.Fatalf("nodes outside the subscription changed: %+v", cfg.Outbounds)
 	}
 }

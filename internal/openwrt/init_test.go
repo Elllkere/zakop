@@ -22,17 +22,17 @@ func TestInitScriptStartsTwoProcdInstances(t *testing.T) {
 	if !strings.Contains(s, "procd_open_instance zakopd") {
 		t.Fatalf("missing zakopd procd instance:\n%s", s)
 	}
-	if !strings.Contains(s, "procd_open_instance sing-box") {
-		t.Fatalf("missing sing-box procd instance:\n%s", s)
+	if !strings.Contains(s, "procd_open_instance xray") {
+		t.Fatalf("missing xray procd instance:\n%s", s)
 	}
-	if !strings.Contains(s, `procd_set_param command /usr/share/zakop/run-sing-box-log.sh "$singbox_bin" /tmp/zakop/sing-box.json`) {
-		t.Fatalf("sing-box must run through zakop log wrapper:\n%s", s)
+	if !strings.Contains(s, `procd_set_param command /usr/share/zakop/run-xray-log.sh /usr/libexec/zakop/xray /tmp/zakop/xray.json`) {
+		t.Fatalf("xray must run through zakop log wrapper:\n%s", s)
 	}
 	if strings.Count(s, "procd_set_param term_timeout 3") != 2 {
 		t.Fatalf("both procd instances must have a bounded shutdown timeout:\n%s", s)
 	}
-	if !strings.Contains(s, `"$singbox_bin" check -c /tmp/zakop/sing-box.json`) {
-		t.Fatalf("missing sing-box check before procd start:\n%s", s)
+	if !strings.Contains(s, `"$ZAKOPD" check && "$ZAKOPD" compile`) {
+		t.Fatalf("missing xray check before procd start:\n%s", s)
 	}
 	startService := strings.Index(s, "start_service()")
 	lastInstance := strings.LastIndex(s, "procd_close_instance")
@@ -43,22 +43,22 @@ func TestInitScriptStartsTwoProcdInstances(t *testing.T) {
 	if !(lastInstance >= 0 && startedHook > lastInstance && ready > startedHook && apply > ready && dnsmasq > apply) {
 		t.Fatalf("DNS services must become ready before nft and dnsmasq are enabled:\n%s", s)
 	}
-	start := strings.Index(s, "procd_open_instance sing-box")
+	start := strings.Index(s, "procd_open_instance xray")
 	if start < 0 {
-		t.Fatalf("missing sing-box procd block:\n%s", s)
+		t.Fatalf("missing xray procd block:\n%s", s)
 	}
 	end := strings.Index(s[start:], "procd_close_instance")
 	if end < 0 {
-		t.Fatalf("missing sing-box procd close:\n%s", s[start:])
+		t.Fatalf("missing xray procd close:\n%s", s[start:])
 	}
 	block := s[start : start+end]
 	if strings.Contains(block, "procd_set_param stdout 1") || strings.Contains(block, "procd_set_param stderr 1") {
-		t.Fatalf("sing-box stdout/stderr must not be forwarded to system log:\n%s", block)
+		t.Fatalf("xray stdout/stderr must not be forwarded to system log:\n%s", block)
 	}
 }
 
-func TestSingBoxWrapperRestartsAfterSustainedDNSFailure(t *testing.T) {
-	data, err := os.ReadFile("../../embedded/files/usr/share/zakop/run-sing-box-log.sh")
+func TestXrayWrapperRestartsAfterSustainedDNSFailure(t *testing.T) {
+	data, err := os.ReadFile("../../embedded/files/usr/share/zakop/run-xray-log.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,46 +66,46 @@ func TestSingBoxWrapperRestartsAfterSustainedDNSFailure(t *testing.T) {
 	for _, want := range []string{
 		`health_failures_max="${ZAKOP_DNS_HEALTH_FAILURES:-3}"`,
 		`"$zakopd_bin" ready -timeout "${health_timeout}s"`,
-		`real DNS health check failed $health_failures times; restarting sing-box`,
+		`real DNS health check failed $health_failures times; restarting xray`,
 		`kill "$child_pid"`,
 		`trap stop_child INT TERM`,
 	} {
 		if !strings.Contains(s, want) {
-			t.Fatalf("sing-box DNS watchdog is missing %q:\n%s", want, s)
+			t.Fatalf("xray DNS watchdog is missing %q:\n%s", want, s)
 		}
 	}
 	if strings.Contains(s, `exec "$bin" run`) {
-		t.Fatalf("wrapper cannot supervise an exec-replaced sing-box process:\n%s", s)
+		t.Fatalf("wrapper cannot supervise an exec-replaced xray process:\n%s", s)
 	}
 }
 
-func TestSingBoxWrapperDNSWatchdogRestartsChild(t *testing.T) {
+func TestXrayWrapperDNSWatchdogRestartsChild(t *testing.T) {
 	tempDir := t.TempDir()
 	startsPath := filepath.Join(tempDir, "starts")
 	stopsPath := filepath.Join(tempDir, "stops")
-	logPath := filepath.Join(tempDir, "sing-box.log")
-	singBoxPath := filepath.Join(tempDir, "sing-box")
+	logPath := filepath.Join(tempDir, "xray.log")
+	xrayPath := filepath.Join(tempDir, "xray")
 	zakopdPath := filepath.Join(tempDir, "zakopd")
 
-	singBoxScript := `#!/bin/sh
+	xrayScript := `#!/bin/sh
 printf 'start\n' >> "$ZAKOP_TEST_STARTS"
 trap 'printf "stop\n" >> "$ZAKOP_TEST_STOPS"; exit 0' TERM INT
 while :; do
 	sleep 1
 done
 `
-	if err := os.WriteFile(singBoxPath, []byte(singBoxScript), 0755); err != nil {
+	if err := os.WriteFile(xrayPath, []byte(xrayScript), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(zakopdPath, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 
-	wrapper := "../../embedded/files/usr/share/zakop/run-sing-box-log.sh"
-	cmd := exec.Command("sh", wrapper, singBoxPath, filepath.Join(tempDir, "config.json"))
+	wrapper := "../../embedded/files/usr/share/zakop/run-xray-log.sh"
+	cmd := exec.Command("sh", wrapper, xrayPath, filepath.Join(tempDir, "config.json"))
 	cmd.Env = append(os.Environ(),
 		"ZAKOP_ZAKOPD="+zakopdPath,
-		"ZAKOP_SINGBOX_LOG="+logPath,
+		"ZAKOP_XRAY_LOG="+logPath,
 		"ZAKOP_DNS_HEALTH_GRACE_SECONDS=1",
 		"ZAKOP_DNS_HEALTH_INTERVAL_SECONDS=1",
 		"ZAKOP_DNS_HEALTH_FAILURES=2",
@@ -130,7 +130,7 @@ done
 		}
 		if time.Now().After(deadline) {
 			logData, _ := os.ReadFile(logPath)
-			t.Fatalf("watchdog did not restart sing-box; starts=%q log=%q", data, logData)
+			t.Fatalf("watchdog did not restart xray; starts=%q log=%q", data, logData)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -146,14 +146,14 @@ done
 			t.Fatalf("wrapper did not stop cleanly: %v", err)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("wrapper did not terminate its sing-box child")
+		t.Fatal("wrapper did not terminate its xray child")
 	}
 
 	logData, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(logData), "real DNS health check failed 2 times; restarting sing-box") {
+	if !strings.Contains(string(logData), "real DNS health check failed 2 times; restarting xray") {
 		t.Fatalf("watchdog restart was not logged: %s", logData)
 	}
 	stopData, err := os.ReadFile(stopsPath)
@@ -161,7 +161,7 @@ done
 		t.Fatal(err)
 	}
 	if strings.Count(string(stopData), "stop\n") < 2 {
-		t.Fatalf("watchdog or wrapper left a sing-box child running: %q", stopData)
+		t.Fatalf("watchdog or wrapper left a xray child running: %q", stopData)
 	}
 }
 
@@ -265,5 +265,83 @@ func TestInitScriptManagesSubscriptionCron(t *testing.T) {
 	providerBlock := s[start : start+end]
 	if strings.Contains(providerBlock, "config_get_bool enabled") || strings.Contains(providerBlock, "$enabled") {
 		t.Fatalf("provider cron must depend only on auto_update, not provider enabled:\n%s", providerBlock)
+	}
+}
+
+func TestXrayInitLifecycle(t *testing.T) {
+	// All router commands are mocked, including cleanup on failed starts.
+	script := `
+. "$1"
+ZAKOPD=stub_zakopd
+stub_zakopd() {
+	if [ "$1" = core ]; then echo xray; return; fi
+	echo "$1"
+	[ "$1" != "$fail" ]
+}
+fail="$2"
+config_load() { :; }
+config_get_bool() { eval "$1=1"; }
+procd_open_instance() { echo "instance:$1"; }
+procd_close_instance() { :; }
+procd_set_param() { if [ "$1" = command ]; then echo "$*"; fi; }
+zakop_write_dnsmasq() { echo dnsmasq; [ "$fail" != dnsmasq ]; }
+zakop_write_cron() { echo cron; }
+stop_service() { echo cleanup; }
+procd_kill() { echo "kill:$1"; }
+start_service || :
+service_started
+`
+	for _, fail := range []string{"", "check", "compile", "ready", "apply", "dnsmasq"} {
+		t.Run("fail-"+fail, func(t *testing.T) {
+			cmd := exec.Command("sh", "-c", script, "test", "../../embedded/files/etc/init.d/zakop", fail)
+			out, err := cmd.CombinedOutput()
+			log := string(out)
+			if (err != nil) != (fail != "") || strings.Contains(log, "instance:sing-box") {
+				t.Fatalf("unexpected result: %v %s", err, log)
+			}
+			if fail != "" {
+				suffix := fail + "\ncleanup\n"
+				if fail == "ready" || fail == "apply" || fail == "dnsmasq" {
+					suffix += "kill:zakop\n"
+				}
+				if !strings.HasSuffix(log, suffix) || (fail != "dnsmasq" && strings.Contains(log, "dnsmasq")) {
+					t.Fatalf("failed startup did not roll back: %s", log)
+				}
+				return
+			}
+			for _, want := range []string{"check\ncompile\ninstance:zakopd", "instance:xray", "/usr/libexec/zakop/xray /tmp/zakop/xray.json", "ready\napply\ndnsmasq\ncron"} {
+				if !strings.Contains(log, want) {
+					t.Fatalf("missing %q: %s", want, log)
+				}
+			}
+		})
+	}
+}
+
+func TestDNSMasqReloadProbe(t *testing.T) {
+	const script = `
+. "$1"
+ZAKOPD=probe
+probe() { echo "$*"; }
+uci() {
+	case "$3" in
+		*.port) [ -n "$configured" ] && echo "$configured" ;;
+		*.interface) [ "$custom" = 1 ] ;;
+		*) return 1 ;;
+	esac
+}
+zakop_wait_dnsmasq
+`
+	for _, tc := range []struct{ port, custom, want string }{
+		{"", "0", "ready -dnsmasq-port 53 -timeout 10s"},
+		{"1053", "0", "ready -dnsmasq-port 1053 -timeout 10s"},
+		{"0", "0", ""}, {"", "1", ""},
+	} {
+		cmd := exec.Command("sh", "-c", script, "test", "../../embedded/files/etc/init.d/zakop")
+		cmd.Env = append(os.Environ(), "configured="+tc.port, "custom="+tc.custom)
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != tc.want {
+			t.Errorf("probe %v: %v %q", tc, err, out)
+		}
 	}
 }

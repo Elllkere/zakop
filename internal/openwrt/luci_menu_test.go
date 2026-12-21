@@ -72,8 +72,7 @@ func TestLuCIACLAllowsStatusAndVersionCommands(t *testing.T) {
 		`"/bin/pidof": [ "exec" ]`,
 		`"/etc/init.d/zakop": [ "exec" ]`,
 		`"/usr/bin/zakopd": [ "exec" ]`,
-		`"/usr/bin/sing-box": [ "exec" ]`,
-		`"/usr/libexec/zakop/sing-box": [ "exec" ]`,
+		`"/usr/libexec/zakop/xray": [ "exec" ]`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("ACL missing %q:\n%s", want, s)

@@ -5,11 +5,11 @@ Future Codex sessions should read this file before making changes.
 
 ## Project Goal
 
-`zakop` is a pre-sing-box policy router for OpenWrt/ImmortalWrt. Routing
-decisions must happen before traffic enters sing-box. Traffic that should be
-direct/bypassed must never enter sing-box.
+`zakop` is a policy router for OpenWrt/ImmortalWrt. Routing
+decisions must happen before traffic enters Xray. Traffic that should be
+direct/bypassed must never enter Xray.
 
-sing-box is used only as:
+Xray is used only as:
 
 - FakeIP DNS owner.
 - TProxy inbound backend.
@@ -38,29 +38,41 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/elllkere/zakop/main/embedd
 
 The embedded archive is `dist/zakop-openwrt-embedded.tar.gz` and should contain a
 top-level `zakop/` directory.
+Xray is the only runtime. The default pack command also writes a byte-identical
+`dist/zakop-openwrt-xray.tar.gz` for existing Xray updaters. Keep CPU selection in the installer and extract only the selected target and
+shared runtime files into router tmpfs.
+Release builds fetch a separate checksum-pinned Xray asset for that target
+from the matching tag. For a local test before publication, use
+`./embedded/pack.sh --xray-test linux-arm64` for the Cudy TR3000 256MB v1.
+This produces `dist/zakop-openwrt-xray-test.tar.gz` with that core inside.
+For Xray releases, publish the generated `zakop-xray-release.txt` with the
+matching universal archive and core assets. Keep Xray updates pinned to its
+tag and archive digest. Use the same update route for the marker, archive and
+core. Never fall back to a legacy release channel or a stock Xray binary.
 
 ## Runtime Paths
 
 - `/etc/config/zakop`
 - `/etc/init.d/zakop`
 - `/usr/bin/zakopd`
-- `/usr/libexec/zakop/sing-box`
+- `/usr/libexec/zakop/xray`
 - `/usr/share/zakop/`
 - `/etc/zakop/provider-cache/`
 - `/tmp/zakop/zakop.nft`
-- `/tmp/zakop/sing-box.json`
-- `/tmp/zakop/sing-box.log`
+- `/tmp/zakop/xray.json`
+- `/tmp/zakop/routing.lua`
+- `/tmp/zakop/xray.log`
 - `/var/lib/zakop/`
 
 ## Critical Invariants
 
-- zakop routes before sing-box.
-- nftables decides packet routing before sing-box.
-- direct/bypass traffic must never enter sing-box.
-- sing-box owns FakeIP and the FakeIP domain mapping.
-- sing-box stdout/stderr must not be forwarded to OpenWrt system log. The init
-  script runs sing-box through `/usr/share/zakop/run-sing-box-log.sh`, which
-  writes volatile `/tmp/zakop/sing-box.log` for the LuCI Logs page to avoid
+- zakop routes before Xray.
+- nftables decides packet routing before Xray.
+- direct/bypass traffic must never enter Xray.
+- Xray owns FakeIP and the FakeIP domain mapping.
+- Xray stdout/stderr must not be forwarded to OpenWrt system log. The init
+  script runs Xray through `/usr/share/zakop/run-xray-log.sh`, which
+  writes volatile `/tmp/zakop/xray.log` for the LuCI Logs page to avoid
   persistent flash/overlay writes.
 - zakopd must not proxy transparent TCP/UDP traffic.
 - zakop must only route LAN client traffic.
@@ -83,7 +95,7 @@ Client policies:
 
 - absent/default: follow general `routing_mode`.
 - `proxy`: force non-reserved TCP/UDP from this client through zakop.
-  `option outbound` selects a custom sing-box outbound for this client; a
+  `option outbound` selects a custom Xray outbound for this client; a
   missing legacy value is normalized to the first custom outbound.
 - `direct`: hard bypass. Real DNS only, no FakeIP, nft return before proxy rules.
 
@@ -111,10 +123,11 @@ in rule backups.
 - `dns_listen` is the local zakopd DNS server/listener used by dnsmasq.
 - zakopd is a DNS policy forwarder only. It must not implement normal-path DoH,
   DoT, or DoQ transport clients.
-- sing-box handles DNS transport through three local DNS listeners:
-  `singbox_dns_fakeip` (`127.0.0.1:15353`),
-  `singbox_dns_real_direct` (`127.0.0.1:15354`), and
-  `singbox_dns_real_proxy` (`127.0.0.1:15355`).
+- Xray handles DNS transport through three local DNS listeners:
+  `core_dns_fakeip` (`127.0.0.1:15353`),
+  `core_dns_real_direct` (`127.0.0.1:15354`), and
+  `core_dns_real_proxy` (`127.0.0.1:15355`).
+- Accept legacy `singbox_dns_*` and `singbox_dns` as fallbacks. Ignore `singbox_bin`.
 - `real_dns_mode` is `direct` or `proxy`.
 - `real_dns_outbound` selects the custom outbound used by the real-proxy DNS
   listener when `real_dns_mode=proxy`; do not use `proxy_default`.
@@ -122,11 +135,11 @@ in rule backups.
 - `real_dns_server` may be `host` or `host:port`; LuCI saves `host:port` using
   the default port for the selected transport when no port is entered.
 - `real_dns_server_name` and `real_dns_path` describe the upstream used by
-  generated sing-box DNS servers. LuCI combines these into one DoH server/path
+  generated Xray DNS servers. LuCI combines these into one DoH server/path
   field for HTTPS.
 - `real_dns_upstream` and `dns_upstream_*` are legacy compatibility mirrors.
-- FakeIP DNS decisions forward DNS wire queries to sing-box FakeIP DNS.
-  Direct/real DNS decisions forward DNS wire queries to the selected sing-box
+- FakeIP DNS decisions forward DNS wire queries to Xray FakeIP DNS.
+  Direct/real DNS decisions forward DNS wire queries to the selected Xray
   real DNS listener.
 - DNS queries originating from loopback, a router-owned address, or any
   non-LAN source must always use real DNS and must not receive FakeIP. Router
@@ -134,7 +147,7 @@ in rule backups.
   router would make matched destinations unreachable.
 - dnsmasq `addsubnet=32` is used only as local metadata so zakopd can recover
   the original LAN client IP. zakopd must strip EDNS Client Subnet before
-  forwarding DNS queries to sing-box/public resolvers.
+  forwarding DNS queries to Xray/public resolvers.
 - When `manage_dnsmasq=1`, nftables redirects plain IPv4 LAN TCP/UDP port 53
   traffic to the router dnsmasq. This keeps DNS from clients behind a bridge/AP
   on the FakeIP policy path even when they select another classic DNS server.
@@ -255,10 +268,15 @@ FakeIP matching must ignore ports because DNS phase has no packet port.
 ## Current Outbound Model
 
 - Built-in outbound tags are `direct` and `blocked`.
-- Built-ins must not be created as `config outbound` sections. Only `direct`
-  is generated as a sing-box outbound; blocking is enforced by zakop DNS policy
-  and nftables before sing-box. Do not generate legacy `block`/`dns` outbounds,
-  which were removed in sing-box 1.13.
+- Do not create UCI sections for built-ins. Direct traffic bypasses the core.
+  Xray's default outbound must be a blackhole. Preserve UCI tag and port order.
+  Isolate incompatible profiles without silently rerouting their traffic.
+  Keep compatibility notes in Outbounds only and disable unsupported choices.
+- When zakop preserves a setting and the bundled Xray accepts it without
+  warnings, do not warn or restrict selection. Client-specific hints such as
+  support-x25519mlkem768 on REALITY are not partial imports. Preserve the
+  requested fingerprint, including Hysteria2 fp=edge. Report actual dropped
+  settings, core deprecations and incompatibilities separately.
 - Creatable outbound types are `vless`, `hysteria2`, `shadowsocks`, and
   `trojan`.
 - Custom outbounds use stable UCI section/tag IDs plus editable `label`.
@@ -278,14 +296,11 @@ FakeIP matching must ignore ports because DNS phase has no packet port.
   incrementally. Job start/status must not use rpcd file.exec. Transient status
   timeouts retry the same job; transport errors must not mark a proxy as failed.
   Skip no-op UCI commits before testing to avoid config.change reloads.
-  The backend shares one temporary sing-box per batch of up to 32 nodes and
+  The backend shares one temporary Xray per batch of up to 32 nodes and
   limits URLTest concurrency to four; individual failures do not stop the batch.
-  The backend uses the native sing-box Clash API URLTest delay endpoint through
-  a localhost-only temporary controller, without adding an automatic selector
-  or router-self nft/TProxy routing.
-- Outbounds LuCI should expose homeproxy-like controls for supported protocols:
-  VLESS flow dropdown, Shadowsocks method dropdown, TLS min/max/ciphers, allow
-  insecure, ECH, uTLS fingerprint, REALITY, and V2Ray transport fields. Hide
+  Use curl through temporary loopback HTTP inbounds, with one warm-up pass.
+- Expose Xray-compatible TLS, REALITY, transport and Shadowsocks controls.
+  Keep legacy UCI settings until explicitly cleared by the user. Hide
   REALITY public key/short ID until REALITY is enabled.
 - `proxy_default` is deprecated. LuCI must not create or offer it.
 - Old rules with `option outbound 'proxy_default'` may be normalized to
@@ -295,19 +310,17 @@ FakeIP matching must ignore ports because DNS phase has no packet port.
   use the first custom outbound in UCI order.
 - LuCI must not create a proxy rule when no custom outbound exists.
 - Each proxy rule routes through its own selected outbound. IP/CIDR rules use
-  per-outbound nft TProxy targets; FakeIP domain rules use sing-box reverse
-  mapping followed by ordered domain route rules. Do not collapse rule
-  outbounds into one shared sing-box `route.final`.
+  per-outbound nft TProxy targets; FakeIP domain rules use Xray reverse
+  mapping followed by ordered domain rules in `routing.lua`.
 - `config outbound_pool` provides strict-priority failover across two or more
-  unique concrete custom outbounds. Pool tags share the selectable namespace
-  with outbound tags, nested pools are not supported, and list order is
-  priority order. Pools are generated as sing-box selectors; zakopd uses the
-  localhost-only Clash API to choose the first healthy member and return to a
+  unique concrete custom outbounds. Nested pools are unsupported. Probe fixed
+  targets through local tunnels and use the local Xray API to select the first
+  healthy member. Recheck members in priority order to return to a
   recovered higher-priority member. Pools are selectable everywhere a custom
   outbound is selected, including temporary update paths, which retry concrete
   pool members sequentially.
 - Startup must not enable nft/TProxy policy or point dnsmasq at zakopd until an
-  end-to-end query through zakopd and the selected sing-box real-DNS listener
+  end-to-end query through zakopd and the selected Xray real-DNS listener
   succeeds.
 - Do not implement `reload_service()` by calling `start_service()` directly.
   Network/config reloads must use rc.common's procd-aware start wrapper so the
@@ -347,11 +360,11 @@ FakeIP matching must ignore ports because DNS phase has no packet port.
   `/etc/crontabs/root`; preserve user cron lines and only rewrite the marked
   zakop block.
 - `update_via=direct` uses direct curl fetching. `update_via=proxy` uses a
-  temporary sing-box mixed inbound and a selected custom outbound; it must not
+  temporary Xray HTTP inbound and a selected custom outbound; it must not
   route router-self traffic through nftables.
 - The zakop self-updater uses `config main` options `update_via=direct|proxy`
   and `update_outbound`. Proxy mode downloads the version marker, installer,
-  and release archive through the same temporary sing-box mixed-proxy model;
+  and release archive through the same temporary Xray HTTP proxy;
   it must not add router-self nft/TProxy rules.
 - Subscription update intervals are stored in UCI for scheduling/UX; manual
   update is currently the explicit LuCI action.
@@ -366,7 +379,11 @@ OpenWrt/ImmortalWrt LuCI instance.
 - Do not implement a custom FakeIP allocator in v1.
 - Do not add fw3/iptables support.
 - Do not route WAN/inbound/non-LAN prerouting traffic.
-- Do not overwrite `/usr/bin/sing-box`.
+- Do not overwrite or remove `/usr/bin/sing-box`. Only clean up the idle
+  zakop-managed binary after two verified Xray starts and after committing
+  the upgrade. Preserve it for rollback on any startup failure.
+- OpenWrt uclient-fetch rejects wget's -t flag. Test the wget path without
+  curl when modifying the installer or upgrader.
 - Do not make providers create rules or rules create providers.
 - Do not generate thousands of nft rules for CIDR lists.
 - Do not reintroduce `match_all`.
@@ -400,6 +417,43 @@ When changing LuCI JavaScript under
 OpenWrt LuCI documentation with Context7 before relying on `form` or `uci` API
 details. Verify names and behavior for `form.Map`, sections, option flags,
 save hooks, and `uci.sections`/`uci.set` persistence.
+
+## Xray-core upgrades
+
+The Xray backend uses a pinned build in `experimental/xray/build.sh`.
+See `docs/XRAY_PREVIEW.md`. On every Xray-core upgrade, check the target
+release notes, official documentation and source for native replacements for
+each of these changes separately.
+
+- `fakedns.patch`, `state.go.in` and `cache.go.in` save and restore the core's
+  FakeDNS mappings in a private volatile directory (`ZAKOP_XRAY_CACHE_DIR`).
+  An old FakeIP must still resolve to its domain before any new DNS query
+  after a graceful restart or a crash following a completed snapshot.
+- `connectivity.patch` and `probe/target.go` guard direct burstObservatory
+  connectivity requests. Check every resolved destination before connecting,
+  exclude local and reserved networks, disable redirects and environment
+  proxies, and keep recording failed proxy probes when the direct check is
+  blocked. Run `TestCoreConnectivityGuard` with the bundled core.
+- `doh.go.in` provides the `zakop-doh` outbound. Verify forwarding of DNS
+  messages including non-A/AAAA queries over authenticated HTTPS, with the
+  configured server name and path, directly and through a selected outbound
+  or pool. Built-in DoH for IP lookups alone is insufficient. Preserve the
+  selected path on failure and never fall back to plaintext DNS.
+
+Prefer native equivalents once verified. Adapt the generator, startup options
+and tests, then remove only the superseded changes. Port and rebuild any
+remaining changes against the new source. Update the version, verified source
+SHA-256, toolchain as needed and preview documentation. Never silently replace
+a build requiring these extensions with a stock binary, including in an updater.
+
+Build for the supported targets. Run the integration tests with both binary
+paths set and check that the relevant cases actually ran, especially
+`TestCoreFakeDNSRestart`, `TestCoreStreamDNS` and `TestCoreStrictPriority`.
+
+```sh
+XRAY_BIN=/absolute/path/to/stock-xray XRAY_ZAKOP_BIN=/absolute/path/to/zakop-xray \
+  go test -count=1 -v ./internal/xray ./cmd/zakopd
+```
 
 ## Distribution Rebuild
 
