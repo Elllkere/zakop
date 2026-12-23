@@ -467,3 +467,22 @@ func TestClientDomainRulesPrecedeSharedDNSPolicy(t *testing.T) {
 		t.Fatalf("global DNS policy changed: %+v", decision)
 	}
 }
+
+func TestLiveRulesSwitchBothWorkers(t *testing.T) {
+	p := Proxy{FilterAAAAForFakeIP: true, Rules: []config.Rule{fakeRule("youtube.com")}}
+	publish := p.LiveRules()
+	udp, tcp := p.handleUDP, p.handleTCPQuery
+	for _, code := range []byte{0, 3, 0} {
+		for _, handle := range []func(context.Context, []byte, string) ([]byte, error){udp, tcp} {
+			msg, err := handle(context.Background(), testQuery(qTypeAAAA), "192.168.8.10")
+			if err != nil || len(msg) < 12 || msg[3]&15 != code {
+				t.Fatalf("want DNS rcode %d, got %x %v", code, msg, err)
+			}
+		}
+		next := fakeRule("youtube.com")
+		if code == 0 {
+			next.Action = "block"
+		}
+		publish([]config.Rule{next})
+	}
+}

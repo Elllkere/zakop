@@ -49,6 +49,12 @@ can use interval mode with `option update_schedule 'interval'` and
 `option update_interval_minutes '360'`. Supported intervals are `15`, `30`,
 `60`, `120`, `180`, `360`, `720`, and `1440` minutes.
 
+Provider downloads from LuCI, cron and the CLI refresh nftables sets and
+domain rules in place. `Update all` applies successful downloads once at the
+end. Retry a failed refresh with `zakopd providers apply`. Connections whose
+destination changes routes may need to reconnect. Subscription updates and
+Save & Apply can still restart the service.
+
 The LuCI Providers page can import provider presets. It includes community
 domain provider sources for Telegram, TikTok, Twitter, YouTube, Meta, Discord,
 and Anime from `itdoginfo/allow-domains`, plus built-in IP presets such as

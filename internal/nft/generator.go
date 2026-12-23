@@ -107,10 +107,10 @@ func generate(in Input, diagnostics bool) (string, error) {
 		if hasClientFakeIP {
 			b.WriteString(fmt.Sprintf("\t\tip saddr @client_rules4 ip daddr %s meta l4proto { tcp, udp }%s goto %s\n", cfg.Main.FakeIPRange, counter(cfg), clientFakeIP.Chain))
 		}
-		if cfg.Main.FakeIPEnabled && defaultProxyTarget.Tag != "" && hasProxyDomainRule(rules) {
+		if cfg.Main.FakeIPEnabled && defaultProxyTarget.Tag != "" && hasProxyDomainRule(cfg, rules) {
 			b.WriteString(fmt.Sprintf("\t\tip daddr %s meta l4proto { tcp, udp }%s jump %s\n", cfg.Main.FakeIPRange, counter(cfg), defaultProxyTarget.Chain))
 		}
-		if err := writeOrderedIPRules(&b, cfg, rules, setIndices, in.RuleCIDRs, proxyTargets); err != nil {
+		if err := writeOrderedIPRules(&b, cfg, rules, setIndices, proxyTargets); err != nil {
 			return "", err
 		}
 	}
@@ -149,19 +149,16 @@ func generate(in Input, diagnostics bool) (string, error) {
 
 func writeRuleSets(b *strings.Builder, rules []config.Rule, setIndices []int, ruleCIDRs map[int][]*net.IPNet) {
 	for i, rule := range rules {
-		if setIndices[i] != i || !ruleengine.HasIPMatch(rule) || len(ruleCIDRs[i]) == 0 {
+		if setIndices[i] != i || !ruleengine.HasIPMatch(rule) {
 			continue
 		}
 		writeSet(b, ruleSetName(i), policy.CIDRStrings(policy.NormalizeIPv4CIDRs(ruleCIDRs[i])))
 	}
 }
 
-func writeOrderedIPRules(b *strings.Builder, cfg config.Config, rules []config.Rule, setIndices []int, ruleCIDRs map[int][]*net.IPNet, proxyTargets []proxyroute.Target) error {
+func writeOrderedIPRules(b *strings.Builder, cfg config.Config, rules []config.Rule, setIndices []int, proxyTargets []proxyroute.Target) error {
 	for i, rule := range rules {
 		if !ruleengine.HasIPMatch(rule) {
-			continue
-		}
-		if len(ruleCIDRs[setIndices[i]]) == 0 {
 			continue
 		}
 		matches, err := rulePacketMatches(ruleSetName(setIndices[i]), rule)
@@ -190,10 +187,19 @@ func writeOrderedIPRules(b *strings.Builder, cfg config.Config, rules []config.R
 	return nil
 }
 
-func hasProxyDomainRule(rules []config.Rule) bool {
+func hasProxyDomainRule(cfg config.Config, rules []config.Rule) bool {
 	for _, rule := range rules {
-		if rule.ClientIP == "" && rule.Enabled && rule.Action == "proxy" && ruleengine.HasDomainIncludes(rule) {
+		if rule.ClientIP != "" || !rule.Enabled || rule.Action != "proxy" {
+			continue
+		}
+		// Reserve the FakeIP path even before a provider's first download.
+		if ruleengine.HasDomainIncludes(rule) || len(rule.DomainProviders)+len(rule.DomainFiles) != 0 {
 			return true
+		}
+		for _, name := range rule.Providers {
+			if p, ok := cfg.ProviderByName(name); ok && p.Type == "domain" {
+				return true
+			}
 		}
 	}
 	return false

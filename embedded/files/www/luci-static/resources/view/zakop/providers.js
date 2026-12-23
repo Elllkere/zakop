@@ -422,9 +422,6 @@ return view.extend({
 				if (res.code)
 					throw new Error(res.stderr || res.stdout || _('Update failed'));
 
-				return zakopUI.restart();
-			})
-			.then(function() {
 				window.location.reload();
 			});
 	},
@@ -449,11 +446,11 @@ return view.extend({
 			}, this))
 			.then(function(updateFailures) {
 				failures = updateFailures;
-				return zakopUI.restart();
+				return zakopUI.runJob('providers-apply');
 			})
 			.then(function(res) {
 				if (res.code)
-					throw new Error(res.stderr || res.stdout || _('Restart failed'));
+					throw new Error(res.stderr || res.stdout || _('Update failed'));
 				if (failures.length == 0)
 					window.location.reload();
 				return failures;
@@ -468,7 +465,7 @@ return view.extend({
 		names.forEach(function(name, index) {
 			chain = chain.then(function() {
 				self.setProviderUpdateAllButton(true, index + 1, names.length);
-				return zakopUI.runJob('providers', [ name ])
+				return zakopUI.runJob('providers-defer', [ name ])
 					.then(function(res) {
 						if (res.code)
 							failures.push({ name: name, error: res.stderr || res.stdout || _('Update failed') });
@@ -527,9 +524,6 @@ return view.extend({
 							throw new Error(_('Save failed'));
 
 						return zakopUI.commitConfig();
-					})
-					.then(function() {
-						return zakopUI.restart();
 					})
 					.then(function() {
 						window.location.reload();

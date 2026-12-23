@@ -162,6 +162,13 @@ ls -la /etc/zakop/provider-cache/
 Telegram provider must save only IPv4 entries. IPv6 lines from the Telegram feed
 are ignored.
 
+With a long-running proxied stream, record `pidof zakopd xray` and update a
+referenced IP source and a domain source via LuCI and cron. Verify new queries
+and connections use the changed lists, the stream keeps transferring and both
+PIDs remain unchanged. Repeat with the same contents and with a failed source
+in the middle of Update all. Verify that successful downloads apply once,
+then reload without changing policy and check the Xray PID again.
+
 ## Import/Subscription Checks
 
 Manual import:

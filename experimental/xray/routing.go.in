@@ -1,0 +1,103 @@
+package router
+
+import (
+	"bufio"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Only the supervised core opts in. Never accept a path or Lua source from
+// the socket. Both the script and its sibling files are in zakop's private dir.
+type liveScript struct {
+	path     string
+	mu       sync.RWMutex
+	listener net.Listener
+	done     chan struct{}
+}
+
+func (e *scriptEngine) start(r *Router) error {
+	if err := e.initPool(r); err != nil {
+		return err
+	}
+	if os.Getenv("ZAKOP_XRAY_LIVE_ROUTING") != "1" {
+		return nil
+	}
+	if !filepath.IsAbs(e.path) {
+		return fmt.Errorf("live routing requires an absolute script path")
+	}
+	socket := e.path + ".sock"
+	_ = os.Remove(socket) // a previous core may have crashed
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(socket, 0600); err != nil {
+		ln.Close()
+		return err
+	}
+	e.listener, e.done = ln, make(chan struct{})
+	go func() {
+		defer close(e.done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if err := e.reload(r, c); err != nil {
+				fmt.Fprintln(c, err)
+			}
+			c.Close()
+		}
+	}()
+	return nil
+}
+
+func (e *liveScript) stopReload() {
+	if e.listener != nil {
+		e.listener.Close()
+		<-e.done
+	}
+}
+
+func (e *scriptEngine) reload(r *Router, c net.Conn) error {
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	reader := bufio.NewReader(c)
+	if cmd, _ := reader.ReadString('\n'); cmd != "prepare\n" {
+		return fmt.Errorf("expected prepare")
+	}
+	path := e.path + ".next.lua"
+	next, err := newScriptEngine(path)
+	if err != nil {
+		return err
+	}
+	// The expensive work runs alongside traffic. Validate HandleRoute in a
+	// fresh VM before allowing zakopd to commit the nft transaction.
+	if err := next.initPool(r); err != nil {
+		return err
+	}
+	c.SetDeadline(time.Now().Add(30 * time.Second))
+	if _, err := fmt.Fprintln(c, "ready"); err != nil {
+		next.close()
+		return err
+	}
+	if cmd, _ := reader.ReadString('\n'); cmd != "commit\n" {
+		next.close()
+		return fmt.Errorf("cancelled")
+	}
+	e.mu.Lock()
+	if err := os.Rename(path, e.path); err != nil {
+		e.mu.Unlock()
+		next.close()
+		return err
+	}
+	old := e.pool
+	e.program, e.pool = next.program, next.pool
+	e.mu.Unlock()
+	fmt.Fprintln(c, "ok")
+	old.Close()
+	return nil
+}

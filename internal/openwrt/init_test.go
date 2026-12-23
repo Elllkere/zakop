@@ -263,6 +263,9 @@ func TestInitScriptManagesSubscriptionCron(t *testing.T) {
 		t.Fatalf("could not find provider cron block end:\n%s", s[start:])
 	}
 	providerBlock := s[start : start+end]
+	if strings.Contains(providerBlock, "/etc/init.d/zakop") || strings.Count(providerBlock, "providers update %s") != 2 {
+		t.Fatalf("fixed and interval provider updates must run without service actions: %s", providerBlock)
+	}
 	if strings.Contains(providerBlock, "config_get_bool enabled") || strings.Contains(providerBlock, "$enabled") {
 		t.Fatalf("provider cron must depend only on auto_update, not provider enabled:\n%s", providerBlock)
 	}

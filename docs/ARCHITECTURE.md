@@ -372,6 +372,23 @@ zakopd providers update
 zakopd providers update telegram_ipv4
 ```
 
+The supervised DNS forwarder accepts a local refresh on
+`/tmp/zakop/providers.sock`. It reuses its startup configuration and watches
+the identities of caches referenced by active rules. Downloads replace
+changed files atomically. Identical and unused lists require no policy rebuild.
+LuCI batches named downloads with `-defer` and finishes with
+`zakopd providers apply`. Successful downloads remain cached for retry if
+activation fails. A stopped service reads the caches on its next start.
+
+The generator reserves empty rule sets and the FakeIP path before the first
+download. A refresh changes only set elements in one nft batch. The supervised
+Xray prepares a new Lua VM over `routing.lua.sock` before the batch and swaps
+it on commit. A failed commit triggers the inverse nft batch. The forwarder
+publishes the new immutable DNS rules after confirmation. The procd file
+`routing.revision` changes on a normal compile that replaces the active script.
+A live update leaves it alone so a later reload does not restart Xray for an
+already applied change.
+
 Provider source defaults to `url`. URL providers use `curl` to download raw
 text. Domain provider text may contain one or more whitespace-separated domains
 per line. A domain provider entry matches the root domain and subdomains.

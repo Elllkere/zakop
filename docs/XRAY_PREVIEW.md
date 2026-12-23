@@ -266,7 +266,7 @@ zakopd xray-compile -config ./zakop -out-dir ./experiment-xhttp -tag my_node -fi
 сохраняется предыдущий выбор. После восстановления приоритетного узла
 менеджер возвращается на него. Открытые соединения не переносятся.
 
-## Дополнения к Xray для DoH и снимков FakeDNS
+## Дополнения к Xray в сборке zakop
 
 Ядро в релизе zakop основано на
 [Xray-core v26.11.9](https://github.com/XTLS/Xray-core/tree/v26.11.9)
@@ -289,6 +289,15 @@ zakopd xray-compile -config ./zakop -out-dir ./experiment-xhttp -tag my_node -fi
 маршрута zakop. У Xray есть и собственный DoH для встроенного резолвера.
 Сейчас каждый запрос создаёт новое TLS-соединение. Стоимость этого решения
 на роутере ещё предстоит измерить.
+
+Обёртка основного процесса задаёт `ZAKOP_XRAY_LIVE_ROUTING=1`.
+Расширение `routing.patch` и `routing.go.in` открывает локальный сокет
+`/tmp/zakop/routing.lua.sock` с правами 0600. По команде `prepare` Xray
+загружает `routing.lua.next.lua` в отдельную виртуальную машину и проверяет
+`HandleRoute`. Команда `commit` заменяет файл и переключает новые соединения
+на подготовленный скрипт. При закрытии сокета до подтверждения остаётся
+прежний скрипт. Существующие потоки, FakeDNS и пулы продолжают работать.
+Сценарий с открытым TCP-соединением проверяет `TestCoreProviderRefresh`.
 
 Чтобы включить восстановление FakeIP, передайте переменную окружения
 `ZAKOP_XRAY_CACHE_DIR=/tmp/zakop/xray-fakedns` процессу `xray-zakop run`

@@ -33,6 +33,8 @@ case "$flavor" in
 			[ -s "$TMP/source/upstream.tar.gz" ]
 			[ -x "$TMP/source/build.sh" ]
 			[ -s "$TMP/source/connectivity.patch" ]
+			[ -s "$TMP/source/routing.patch" ]
+			[ -s "$TMP/source/routing.go.in" ]
 			[ -s "$TMP/source/probe/target.go" ]
 			run_target="$(cat "$TMP/zakop-target.txt")"
 			case " $targets " in *" $run_target "*) ;; *) exit 1 ;; esac
@@ -44,7 +46,7 @@ case "$flavor" in
 				[ "$(cat "$assets/zakop-xray-release.txt")" = "$(cat "$TMP/zakop-version.txt") ${sum%% *}" ]
 				cmp "$assets/zakop-openwrt-embedded.tar.gz" "$assets/zakop-openwrt-xray.tar.gz"
 			fi
-			tar -tzf "$assets/zakop-xray-source.tar.gz" source/upstream.tar.gz source/build.sh source/connectivity.patch source/probe/target.go >/dev/null
+			tar -tzf "$assets/zakop-xray-source.tar.gz" source/upstream.tar.gz source/build.sh source/connectivity.patch source/routing.patch source/routing.go.in source/probe/target.go >/dev/null
 		fi
 		;;
 	*) echo "invalid build flavor" >&2; exit 1 ;;

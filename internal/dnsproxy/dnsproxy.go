@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/elllkere/zakop/internal/config"
@@ -25,6 +26,7 @@ type Proxy struct {
 	LANSubnets          []*net.IPNet
 	LocalIPs            map[string]struct{}
 	Rules               []config.Rule
+	liveRules           *atomic.Pointer[[]config.Rule]
 	FilterAAAAForFakeIP bool
 	Timeout             time.Duration
 	fakeForwardSlots    chan struct{}
@@ -76,6 +78,16 @@ func New(cfg config.Config) Proxy {
 		fakeForwardSlots:    make(chan struct{}, maxFakeDNSForwards),
 		realForwardSlots:    make(chan struct{}, maxRealDNSForwards),
 	}
+}
+
+// LiveRules moves policy into a shared snapshot before the proxy is copied
+// into its UDP and TCP workers. Each request pins one immutable version.
+func (p *Proxy) LiveRules() func([]config.Rule) {
+	store := new(atomic.Pointer[[]config.Rule])
+	initial := p.Rules
+	store.Store(&initial)
+	p.liveRules, p.Rules = store, nil
+	return func(next []config.Rule) { store.Store(&next) }
 }
 
 func (p Proxy) Run(ctx context.Context) error {
@@ -180,6 +192,9 @@ func (p Proxy) handleTCP(ctx context.Context, conn net.Conn) {
 }
 
 func (p Proxy) handleUDP(ctx context.Context, msg []byte, clientIP string) ([]byte, error) {
+	if p.liveRules != nil {
+		p.Rules = *p.liveRules.Load()
+	}
 	if resp, ok := p.localResponse(msg, clientIP); ok {
 		return resp, nil
 	}
@@ -202,6 +217,9 @@ func (p Proxy) handleUDP(ctx context.Context, msg []byte, clientIP string) ([]by
 }
 
 func (p Proxy) handleTCPQuery(ctx context.Context, msg []byte, clientIP string) ([]byte, error) {
+	if p.liveRules != nil {
+		p.Rules = *p.liveRules.Load()
+	}
 	if resp, ok := p.localResponse(msg, clientIP); ok {
 		return resp, nil
 	}

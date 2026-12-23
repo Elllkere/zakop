@@ -55,7 +55,8 @@ func TestProvidersLuCIUsesProviderSections(t *testing.T) {
 		"handleProviderUpdateAll: function()",
 		"runProviderUpdates: function(names)",
 		"setProviderUpdateAllButton: function(running, current, total)",
-		"zakopUI.runJob('providers', [ name ])",
+		"zakopUI.runJob('providers-defer', [ name ])",
+		"zakopUI.runJob('providers-apply')",
 		"failures.push({ name: name, error:",
 		"showProviderUpdateFailures: function(failures)",
 		"Updating %d/%d…",
@@ -70,6 +71,7 @@ func TestProvidersLuCIUsesProviderSections(t *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
+		"zakopUI.restart()",
 		"form.GridSection, 'rule'",
 		"form.DynamicList, 'file'",
 		"form.Value, 'priority'",
@@ -157,7 +159,6 @@ func TestProvidersLuCIImportsProviderPresets(t *testing.T) {
 		"throw new Error(_('Save failed'))",
 		"return zakopUI.commitConfig()",
 		"return self.handleImportProviderPresets().catch(function(err) {",
-		"zakopUI.restart()",
 		"Provider presets already exist",
 	} {
 		if !strings.Contains(s, want) {

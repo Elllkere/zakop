@@ -18,6 +18,8 @@ tar -xzf "$source" -C "$work"
 cd "$work/Xray-core-$version"
 patch -p1 --fuzz=0 < "$here/fakedns.patch"
 patch -p1 --fuzz=0 < "$here/connectivity.patch"
+patch -p1 --fuzz=0 < "$here/routing.patch"
+cp "$here/routing.go.in" app/router/zakop.go
 mkdir -p common/zakop/probe
 cp "$here/probe/target.go" common/zakop/probe/
 cp "$here/cache.go.in" common/cache/zakop.go

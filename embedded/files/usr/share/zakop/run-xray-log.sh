@@ -14,6 +14,7 @@ log_dir="${log_file%/*}"
 child_pid=""
 log_enabled=0
 export ZAKOP_XRAY_CACHE_DIR="${ZAKOP_XRAY_CACHE_DIR:-/tmp/zakop/xray-fakedns}"
+export ZAKOP_XRAY_LIVE_ROUTING=1
 
 # BEGIN NETWORKDEBUG
 debug_snapshot() {

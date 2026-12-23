@@ -6,8 +6,8 @@ root=/tmp/zakop-luci-jobs
 
 validate() {
 	case "$1" in
-		restart|import|upgrade) [ "$#" -eq 1 ] ;;
-		subscriptions|providers) [ "$#" -eq 2 ] && case "$2" in ''|*[!a-zA-Z0-9_]*) return 1 ;; esac ;;
+		restart|import|upgrade|providers-apply) [ "$#" -eq 1 ] ;;
+		subscriptions|providers|providers-defer) [ "$#" -eq 2 ] && case "$2" in ''|*[!a-zA-Z0-9_]*) return 1 ;; esac ;;
 		latency) [ "$#" -le 2 ] && case "${2:-all}" in -*) return 1 ;; esac ;;
 		*) return 1 ;;
 	esac
@@ -36,6 +36,8 @@ case "${1:-}" in
 		set +e
 		case "$1" in
 			restart) /etc/init.d/zakop restart ;;
+			providers-defer) /usr/bin/zakopd providers update -defer "$2" ;;
+			providers-apply) /usr/bin/zakopd providers apply ;;
 			upgrade) (umask 022; /usr/share/zakop/upgrade.sh --luci) ;;
 			import) /usr/bin/zakopd import-uri -file /tmp/zakop-import.txt ;;
 			latency) /usr/bin/zakopd outbounds latency -progress ${2:+"$2"} ;;

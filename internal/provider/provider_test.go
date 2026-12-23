@@ -245,3 +245,26 @@ func TestNormalizeDownloadedIPProviderRejectsInvalidNonIP(t *testing.T) {
 		t.Fatal("expected invalid non-IP provider line to fail")
 	}
 }
+
+func TestUnchangedCacheKeepsFile(t *testing.T) {
+	p := config.Provider{Name: "one", Type: "domain", LocalPath: filepath.Join(t.TempDir(), "one")}
+	var previous os.FileInfo
+	for i, raw := range []string{"Example.NET.", "example.net", "different.test"} {
+		values, err := NormalizeDownloadedList(p, []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, err := WriteCache(p, values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if previous != nil && os.SameFile(previous, current) != (i == 1) {
+			t.Fatalf("unexpected cache identity after %s", raw)
+		}
+		previous = current
+	}
+}

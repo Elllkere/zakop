@@ -481,6 +481,26 @@ function ruleBackups() {
 	assert.equal(api.sections('zakop', 'rule')[0].rule_id, 'youtube');
 }
 
+async function providerUpdates() {
+	const source = fs.readFileSync('embedded/files/www/luci-static/resources/view/zakop/providers.js', 'utf8');
+	const calls = [];
+	const uci = { sections: (config, type, cb) => ['one', 'bad', 'two'].forEach(id => cb({ '.name': id }, id)) };
+	const helper = { runJob: async (job, args = []) => {
+		calls.push([job, ...args]);
+		return args[0] === 'bad' ? { code: 1, stderr: 'failed' } : { code: 0 };
+	} };
+	const page = new Function('view', 'uci', 'zakopUI', 'zakopI18n', 'L', 'window', source)(
+		{ extend: v => v }, uci, helper, { translate: s => s }, { bind: (fn, ctx) => fn.bind(ctx) },
+		{ location: { reload: () => calls.push(['reload']) } });
+	page.handleSaveCommitConfig = async () => calls.push(['save']);
+	page.setProviderUpdateAllButton = () => {};
+	await page.handleProviderUpdate('one');
+	assert.deepEqual(calls.splice(0), [['save'], ['providers', 'one'], ['reload']]);
+	assert.deepEqual(await page.handleProviderUpdateAll(), [{ name: 'bad', error: 'failed' }]);
+	assert.deepEqual(calls, [['save'], ['providers-defer', 'one'], ['providers-defer', 'bad'],
+		['providers-defer', 'two'], ['providers-apply']]);
+}
+
 (async () => {
 	const empty = fixture({});
 	await empty.helper.applyAndRestart();
@@ -533,6 +553,7 @@ function ruleBackups() {
 	await compatibility();
 	balancerCards();
 	await subscriptions();
+	await providerUpdates();
 	await clientForms();
 	ruleBackups();
 	console.log('LuCI runtime checks passed');

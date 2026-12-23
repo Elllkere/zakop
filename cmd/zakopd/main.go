@@ -63,6 +63,7 @@ type subscriptionOptions struct {
 }
 
 type providerOptions struct {
+	deferApply bool
 	configPath string
 	name       string
 }
@@ -183,6 +184,9 @@ func run(args []string) error {
 		}
 		return commandSubscriptionsUpdate(opts)
 	case "providers":
+		if len(args) == 2 && args[1] == "apply" {
+			return notifyProviders(defaultOutDir)
+		}
 		opts, err := parseProviderOptions(args[1:])
 		if err != nil {
 			return err
@@ -361,6 +365,7 @@ func parseProviderOptions(args []string) (providerOptions, error) {
 	fs := flag.NewFlagSet("zakopd providers update", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	opts := providerOptions{configPath: config.DefaultPath}
+	fs.BoolVar(&opts.deferApply, "defer", false, "apply a batch later with providers apply")
 	fs.StringVar(&opts.configPath, "config", opts.configPath, "path to UCI config")
 	if err := fs.Parse(args[1:]); err != nil {
 		return providerOptions{}, err
@@ -425,6 +430,11 @@ func commandApply(opts options) error {
 		fmt.Println("zakop is disabled; nft table and routing removed")
 		return nil
 	}
+	lock, err := lockDir(opts.outDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	nftPath := nftPath(opts)
 	err = xrayRuntime(cfg, opts, true)
 	if err != nil {
@@ -532,7 +542,7 @@ func readFileTail(path string, maxBytes int64) ([]byte, error) {
 }
 
 func commandRun(opts options) error {
-	return commandXrayDNS([]string{"-config", opts.configPath, "-xray-bin", xrayBin})
+	return runDNS(opts.configPath, xrayBin, opts.outDir)
 }
 
 func commandReady(opts readyOptions) error {
@@ -631,36 +641,21 @@ func commandProvidersUpdate(opts providerOptions) error {
 	if err != nil {
 		return err
 	}
-	var matched int
-	var updated int
+	var matched, saved, updated int
+	var failures []error
 	for _, p := range cfg.Providers {
 		if opts.name != "" && p.Name != opts.name {
 			continue
 		}
 		matched++
-		if p.Source != "script" && strings.TrimSpace(p.URL) == "" {
-			return fmt.Errorf("provider %s: url is required", p.Name)
-		}
-		if p.Source == "script" && strings.TrimSpace(p.ScriptPath) == "" {
-			return fmt.Errorf("provider %s: script_path is required", p.Name)
-		}
-		body, err := fetchProvider(cfg, p)
+		count, err := updateProvider(opts.configPath, cfg, p)
 		if err != nil {
-			return fmt.Errorf("provider %s: %w", p.Name, err)
+			failures = append(failures, fmt.Errorf("provider %s: %w", p.Name, err))
+			continue
 		}
-		items, err := provider.NormalizeDownloadedList(p, body)
-		if err != nil {
-			return fmt.Errorf("provider %s: %w", p.Name, err)
-		}
-		path, err := provider.WriteCache(p, items)
-		if err != nil {
-			return fmt.Errorf("provider %s: %w", p.Name, err)
-		}
-		if err := provider.UpdateMetadata(opts.configPath, p.Name, path, len(items)); err != nil {
-			return fmt.Errorf("provider %s: %w", p.Name, err)
-		}
-		fmt.Printf("provider %s: updated items: %d\n", p.Name, len(items))
-		updated += len(items)
+		saved++
+		fmt.Printf("provider %s: updated items: %d\n", p.Name, count)
+		updated += count
 	}
 	if matched == 0 {
 		if opts.name != "" {
@@ -668,8 +663,31 @@ func commandProvidersUpdate(opts providerOptions) error {
 		}
 		return fmt.Errorf("no providers configured")
 	}
+	if saved > 0 && !opts.deferApply && opts.configPath == config.DefaultPath && cfg.Main.Enabled {
+		if err := notifyProviders(defaultOutDir); err != nil {
+			failures = append(failures, err)
+		}
+	}
 	fmt.Printf("providers updated items: %d\n", updated)
-	return nil
+	return errors.Join(failures...)
+}
+
+func updateProvider(path string, cfg config.Config, p config.Provider) (int, error) {
+	if p.Source != "script" && strings.TrimSpace(p.URL) == "" {
+		return 0, errors.New("url is required")
+	}
+	if p.Source == "script" && strings.TrimSpace(p.ScriptPath) == "" {
+		return 0, errors.New("script_path is required")
+	}
+	body, err := fetchProvider(cfg, p)
+	if err != nil {
+		return 0, err
+	}
+	items, err := provider.NormalizeDownloadedList(p, body)
+	if err != nil {
+		return 0, err
+	}
+	return len(items), saveProvider(path, p, items)
 }
 
 func commandDebug(opts options) error {

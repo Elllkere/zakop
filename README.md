@@ -406,6 +406,15 @@ zakopd providers update
 zakopd providers update telegram_ipv4
 ```
 
+При обновлении списков через LuCI, cron или CLI служба продолжает работать.
+IP-списки меняются одной транзакцией nftables. Доменные правила обновляются
+в Xray и DNS-посреднике zakopd. Кнопка `Update all` применяет успешные
+загрузки один раз в конце. При ошибке применения повторить попытку можно
+командой `zakopd providers apply` без скачивания списков. Если для адреса
+изменился маршрут, соединение с этим адресом может потребовать переподключения.
+Изменение настроек через Save & Apply и обновление подписок по-прежнему
+могут перезапускать службу.
+
 LuCI Providers page has an `Import provider presets` action that adds reusable
 community domain sources and built-in IP URL/script sources. It only creates
 providers, with `auto_update '0'`; rules are still configured separately.

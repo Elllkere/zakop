@@ -205,7 +205,7 @@ zakop_append_provider_cron() {
 		interval="$(zakop_interval_minutes "$interval" 2>/dev/null || true)"
 		cron_spec="$(zakop_interval_cron_spec "$interval" 2>/dev/null || true)"
 		[ -n "$cron_spec" ] || cron_spec="$(zakop_interval_cron_spec "360")"
-		printf "%s /usr/bin/zakopd providers update %s >/dev/null 2>&1 && /etc/init.d/zakop restart >/dev/null 2>&1\n" "$cron_spec" "$section" >>"$ZAKOP_CRON_LINES"
+		printf "%s /usr/bin/zakopd providers update %s >/dev/null 2>&1\n" "$cron_spec" "$section" >>"$ZAKOP_CRON_LINES"
 		return 0
 	fi
 	config_get hour "$section" update_hour "0"
@@ -222,7 +222,7 @@ zakop_append_provider_cron() {
 			;;
 	esac
 	[ "$minute" -ge 0 ] && [ "$minute" -le 59 ] || minute="5"
-	printf "%s %s * * * /usr/bin/zakopd providers update %s >/dev/null 2>&1 && /etc/init.d/zakop restart >/dev/null 2>&1\n" "$minute" "$hour" "$section" >>"$ZAKOP_CRON_LINES"
+	printf "%s %s * * * /usr/bin/zakopd providers update %s >/dev/null 2>&1\n" "$minute" "$hour" "$section" >>"$ZAKOP_CRON_LINES"
 }
 
 zakop_write_cron() {
@@ -368,7 +368,7 @@ start_service() {
 
 	procd_open_instance xray
 	procd_set_param command /usr/share/zakop/run-xray-log.sh /usr/libexec/zakop/xray /tmp/zakop/xray.json
-	procd_set_param file /tmp/zakop/xray.json /tmp/zakop/routing.lua
+	procd_set_param file /tmp/zakop/xray.json /tmp/zakop/routing.revision
 	procd_set_param term_timeout 3
 	procd_set_param respawn 3600 5 5
 	procd_close_instance

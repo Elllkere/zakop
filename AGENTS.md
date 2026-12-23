@@ -235,9 +235,14 @@ FakeIP matching must ignore ports because DNS phase has no packet port.
 - `zakopd providers update [name]` updates URL providers using `curl` and script
   providers by executing `script_path`.
 - LuCI Providers exposes `Update all`, which saves UCI and runs one named
-  `zakopd providers update <name>` request at a time to avoid LuCI XHR timeouts.
-  A failed provider is reported but must not stop later providers; restart zakop
-  once after the entire sequence.
+  `zakopd providers update -defer <name>` request at a time to avoid LuCI XHR
+  timeouts. Report failures, continue with later providers and run
+  `zakopd providers apply` once after the sequence. Single updates and cron
+  use `zakopd providers update <name>` with immediate application.
+- Provider data updates must not restart the service. Update only changed
+  rule sets in one nft transaction. Prepare the replacement Lua router before
+  committing a mixed batch and publish DNS rules after Xray acknowledges.
+  Preserve the last working policy on error. Keep subscription updates separate.
 - LuCI Providers page can import built-in IP provider presets for Cloudflare
   (`https://www.cloudflare.com/ips-v4/`), Telegram
   (`https://core.telegram.org/resources/cidr.txt`), Akamai
@@ -434,6 +439,9 @@ each of these changes separately.
   exclude local and reserved networks, disable redirects and environment
   proxies, and keep recording failed proxy probes when the direct check is
   blocked. Run `TestCoreConnectivityGuard` with the bundled core.
+- `routing.patch` and `routing.go.in` let the supervised Xray replace a
+  validated Lua router without interrupting existing streams. Check
+  `TestCoreProviderRefresh` with the bundled core.
 - `doh.go.in` provides the `zakop-doh` outbound. Verify forwarding of DNS
   messages including non-A/AAAA queries over authenticated HTTPS, with the
   configured server name and path, directly and through a selected outbound

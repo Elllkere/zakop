@@ -77,8 +77,21 @@ func commandXrayDNS(args []string) error {
 	if *path == "" || fs.NArg() != 0 {
 		return fmt.Errorf("usage: zakopd xray-dns -config PATH [-xray-bin PATH]")
 	}
-	cfg, err := config.LoadFile(*path)
+	return runDNS(*path, *bin, "")
+}
+
+func runDNS(path, bin, dir string) error {
+	raw, err := os.ReadFile(path)
 	if err != nil {
+		return err
+	}
+	startup := string(raw)
+	cfg, err := config.Parse(startup)
+	if err != nil {
+		return err
+	}
+	active := referencedCaches(cfg)
+	if err := config.LoadRuleDomainFiles(&cfg); err != nil {
 		return err
 	}
 	if err := xray.ValidateRouter(cfg); err != nil {
@@ -89,10 +102,21 @@ func commandXrayDNS(args []string) error {
 	p.FilterAAAAForFakeIP = true
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if dir != "" {
+		dir, err = filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		closeServer, err := listenProviders(dir, startup, active, p.LiveRules())
+		if err != nil {
+			return err
+		}
+		defer closeServer()
+	}
 	if len(cfg.OutboundPools) == 0 {
 		return p.Run(ctx)
 	}
-	manager, err := xray.NewPoolManager(cfg, *bin, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) })
+	manager, err := xray.NewPoolManager(cfg, bin, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) })
 	if err != nil {
 		return err
 	}
@@ -112,6 +136,18 @@ type xrayFile struct {
 }
 
 func buildXrayFiles(cfg config.Config, overrides map[string]importer.Profile, dir string) ([]xrayFile, error) {
+	files, err := buildXrayPolicy(cfg, overrides, dir)
+	if err != nil {
+		return nil, err
+	}
+	nftText, err := compileNFT(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return append([]xrayFile{{filepath.Join(dir, nftFileName), []byte(nftText)}}, files...), nil
+}
+
+func buildXrayPolicy(cfg config.Config, overrides map[string]importer.Profile, dir string) ([]xrayFile, error) {
 	scriptPath := filepath.Join(dir, "routing.lua")
 	router, script, err := xray.BuildRouter(cfg, overrides, scriptPath)
 	if err != nil {
@@ -136,11 +172,7 @@ func buildXrayFiles(cfg config.Config, overrides map[string]importer.Profile, di
 	if err != nil {
 		return nil, err
 	}
-	nftText, err := compileNFT(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return []xrayFile{{scriptPath, script}, {filepath.Join(dir, nftFileName), []byte(nftText)}, {filepath.Join(dir, "xray.json"), data}}, nil
+	return []xrayFile{{scriptPath, script}, {filepath.Join(dir, "xray.json"), data}}, nil
 }
 
 // Apply must use the exact policy that was compiled before the core started.
@@ -149,6 +181,16 @@ func xrayRuntime(cfg config.Config, opts options, verify bool) error {
 	dir, err := filepath.Abs(opts.outDir)
 	if err != nil {
 		return err
+	}
+	if !verify {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		lock, err := lockDir(dir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 	}
 	files, err := buildXrayFiles(cfg, nil, dir)
 	if err != nil {
@@ -163,14 +205,24 @@ func xrayRuntime(cfg config.Config, opts options, verify bool) error {
 		}
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
 	tmp, err := os.MkdirTemp(dir, ".xray-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
+	// procd records file hashes when submitting an instance. Watch a revision
+	// that changes only when a normal compile replaces the active script.
+	// Otherwise a later unrelated reload would restart an already updated core.
+	for _, f := range files {
+		if filepath.Base(f.path) == "routing.lua" {
+			revision := filepath.Join(dir, "routing.revision")
+			current, readErr := os.ReadFile(f.path)
+			if _, err := os.Stat(revision); err != nil || readErr != nil || !bytes.Equal(current, f.data) {
+				files = append(files, xrayFile{revision, []byte(filepath.Base(tmp))})
+			}
+			break
+		}
+	}
 	for _, f := range files {
 		if err := writePrivate(filepath.Join(tmp, filepath.Base(f.path)), f.data); err != nil {
 			return err

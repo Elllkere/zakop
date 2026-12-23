@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"net"
 	"os"
@@ -51,7 +52,37 @@ func writeCacheFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return replaceFile(path, data)
+}
+
+// Readers (including procd startup) must never see a partially written list.
+func replaceFile(path string, data []byte) error {
+	old, err := os.ReadFile(path)
+	if err == nil && bytes.Equal(old, data) {
+		return nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	mode := os.FileMode(0644)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".zakop-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func UpdateMetadata(configPath string, providerName string, localPath string, itemCount int) error {
@@ -87,7 +118,7 @@ func UpdateMetadata(configPath string, providerName string, localPath string, it
 	if _, err := config.Parse(b.String()); err != nil {
 		return fmt.Errorf("generated UCI is invalid: %w", err)
 	}
-	return os.WriteFile(configPath, []byte(b.String()), 0644)
+	return replaceFile(configPath, []byte(b.String()))
 }
 
 func normalizeDomainList(data []byte) []string {

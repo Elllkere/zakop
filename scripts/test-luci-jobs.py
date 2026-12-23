@@ -50,7 +50,21 @@ with tempfile.TemporaryDirectory(prefix='zakop-luci-test-') as temporary:
         assert time.monotonic() < deadline, result
         time.sleep(0.05)
     assert result.stdout == 'exit:7\n--luci\n\n__ZAKOP_JOB_STDERR__\ndiagnostic\n', result
-    for args in [('start', 'arbitrary'), ('start', 'providers', '../invalid'),
+    for action, args, expected in [('providers', ['abc'], 'providers\nupdate\nabc'),
+                                   ('providers-defer', ['abc'], 'providers\nupdate\n-defer\nabc'),
+                                   ('providers-apply', [], 'providers\napply')]:
+        started = run('start', action, *args)
+        assert started.returncode == 0, started
+        deadline = time.monotonic() + 5
+        while True:
+            result = run('status', started.stdout.strip())
+            if result.stdout.startswith('exit:'):
+                break
+            assert time.monotonic() < deadline, result
+            time.sleep(0.05)
+        assert result.stdout == 'exit:7\n' + expected + '\n', result
+    for args in [('start', 'providers-apply', 'abc'), ('start', 'providers-defer', '-config'),
+                 ('start', 'arbitrary'), ('start', 'providers', '../invalid'),
                  ('start', 'upgrade', '--local'),
                  ('status', 'job.../etc'), ('start', 'latency', '-config')]:
         assert run(*args).returncode != 0, args
