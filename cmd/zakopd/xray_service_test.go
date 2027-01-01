@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/elllkere/zakop/internal/config"
+	"github.com/elllkere/zakop/internal/importer"
 )
 
 func useTestXray(t *testing.T) {
@@ -225,7 +226,7 @@ func TestSubscriptionPlaceholderHapp(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		agents = append(agents, r.UserAgent())
-		if r.UserAgent() == "Happ/2.0" {
+		if r.UserAgent() == happAgent && r.Header.Get("Accept") == "application/json" {
 			w.Write(response)
 			return
 		}
@@ -265,7 +266,7 @@ config rule 'select'
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(agents, ",") != "zakop/1,Happ/2.0,zakop/1,Happ/2.0" {
+	if strings.Join(agents, ",") != "zakop/1,Happ/2.0 zakopW/1,zakop/1,Happ/2.0 zakopW/1" {
 		t.Fatalf("agents: %v", agents)
 	}
 }
@@ -277,7 +278,7 @@ func TestConfirmedPlaceholderDoesNotBecomeUnrelatedGroup(t *testing.T) {
 	}
 	happ := strings.TrimSuffix(strings.TrimSpace(string(fixture)), "]") + `,{"remarks":"Title","outbounds":[{"protocol":"vless","tag":"fake","settings":{"address":"123","port":443,"id":"example"}}]}]`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.UserAgent() == "Happ/2.0" {
+		if r.UserAgent() == happAgent && r.Header.Get("Accept") == "application/json" {
 			fmt.Fprint(w, happ)
 			return
 		}
@@ -287,5 +288,67 @@ func TestConfirmedPlaceholderDoesNotBecomeUnrelatedGroup(t *testing.T) {
 	nodes, warning, err := subscriptionNodes(config.Defaults(), config.Subscription{Name: "test", URL: server.URL})
 	if err != nil || len(nodes) != 2 || nodes[0].Outbound.Server != "123" || nodes[1].Outbound.Type != "balancer" || !strings.Contains(warning, "no matching balancer") || strings.Contains(warning, "refresh the subscription") {
 		t.Fatal("numeric title misidentified", err, warning)
+	}
+}
+
+func TestHappRefreshKeepsBalancerAndUpdatesPeers(t *testing.T) {
+	fixture, err := os.ReadFile("../../internal/xray/testdata/happ.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := string(fixture)
+	path := filepath.Join(t.TempDir(), "uci")
+	var original string
+	for i, tc := range []struct{ response, warning string }{
+		{good, ""},
+		{"not JSON", "non-JSON"},
+		{"[", "invalid Xray"},
+		{strings.Replace(good, `"eu"`, `"missing"`, 1), "selector matches no servers"},
+		{`[{"remarks":"Auto","outbounds":[{"protocol":"vless","tag":"fake","settings":{"address":"120","port":443,"id":"example"}}]}]`, "numeric placeholder"},
+		{strings.Replace(strings.Replace(strings.Replace(good, "[", "[{},", 1), `"Auto"`, `" Auto "`, 1), "a.test", "recovered.test", 1), "skipped 1"},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.UserAgent() == "zakop/1" {
+				fmt.Fprintf(w, "vless://secret@120:443#Auto\ntrojan://secret@peer%d.test:443#Other\n", i)
+				return
+			}
+			fmt.Fprint(w, tc.response)
+		}))
+		defer server.Close()
+		if i == 0 {
+			if err := os.WriteFile(path, []byte("config main 'main'\nconfig subscription 'sub'\n option url 'https://example.test'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, err := config.LoadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, warning, err := subscriptionNodes(cfg, config.Subscription{Name: "sub", URL: server.URL})
+		if err != nil || !strings.Contains(warning, tc.warning) || (tc.warning == "" && warning != "") {
+			t.Fatalf("step %d: %v, %s", i, err, warning)
+		}
+		if _, err := importer.ApplyNodes(nodes, importer.ApplyOptions{ConfigPath: path, Source: "sub", Subscription: true, Replace: true}); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := config.LoadFile(path)
+		if err != nil || len(updated.Outbounds) != 2 || updated.Outbounds[1].Server != fmt.Sprintf("peer%d.test", i) {
+			t.Fatalf("step %d: peer not updated: %v", i, err)
+		}
+		group := updated.Outbounds[0]
+		if i == 0 {
+			original = group.XrayProfile
+			continue
+		}
+		if group.Type != "balancer" || group.Tag != cfg.Outbounds[0].Tag {
+			t.Fatal("lost balancer or tag")
+		}
+		if strings.Contains(tc.response, "recovered.test") {
+			if !strings.Contains(group.XrayProfile, "recovered.test") {
+				t.Fatal("did not recover")
+			}
+		} else if group.XrayProfile != original || !strings.Contains(warning, "kept balancer") {
+			t.Fatalf("step %d: failed to keep original: %s", i, warning)
+		}
 	}
 }

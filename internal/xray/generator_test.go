@@ -21,6 +21,26 @@ const udpMask = `{"udp":[{"type":"salamander","settings":{"password":"mask+secre
 const edgeReality = vless + "encryption=none&flow=xtls-rprx-vision&fp=edge&pbk=6pFSZEAxUEdlSP2rlegDQl3ZM93KZ6VL-pSbGnHg1mU&security=reality&sid=0123&sni=example.test&spx=&support-x25519mlkem768=true&type=tcp#se-vless"
 const edgeHysteria = hy2 + "&alpn=h3&fp=edge" + salamander + "&security=tls#se-hyst"
 const quicMask = `{"quicParams":{"congestion":"bbr","bbrProfile":"standard","keepAlivePeriod":10,"disableGSO":true}}`
+const customHeader = `{"tcp":[{"type":"header-custom","settings":{"clients":[[{"type":"hex","delay":0,"packet":"16030100050000000001"}]],"servers":[[{"type":"hex","delay":0,"packet":"16030300050200000100"}]]}}]}`
+
+func TestTCPHeaderCustom(t *testing.T) {
+	out := preview(t, vless+"fm="+url.QueryEscape(customHeader))
+	for _, want := range []string{"header-custom", "16030100050000000001", "16030300050200000100"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(customHeader, "160301", "xyz", 1),
+		strings.Replace(customHeader, "delay", "unknown", 1),
+		strings.Replace(customHeader, "header-custom", "fragment", 1),
+	} {
+		if _, err := ParseNode(vless + "fm=" + url.QueryEscape(bad)); err == nil {
+			t.Fatal("invalid header accepted")
+		}
+	}
+}
+
 const fragment = `{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"30-60","delay":"1-3","maxSplit":"3-5"}}]}`
 
 func preview(t *testing.T, link string) []byte {
@@ -236,6 +256,7 @@ func TestCoreAcceptsPreview(t *testing.T) {
 		t.Skip("set XRAY_BIN to validate with Xray-core")
 	}
 	links := map[string]string{
+		"header-custom": vless + "fm=" + url.QueryEscape(customHeader),
 		"edge-reality":  edgeReality,
 		"edge-hy2":      edgeHysteria,
 		"hy2-quic":      hy2 + "&fp=edge&fm=" + url.QueryEscape(quicMask),

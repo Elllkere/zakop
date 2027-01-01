@@ -140,6 +140,7 @@ type tcpSettings struct{ Header *struct{ Type string } }
 
 // Do not accept routing marks, interfaces, dialerProxy or arbitrary sockopts.
 type nativeSocket struct {
+	TCPUserTimeout       *int32 `json:"tcpUserTimeout,omitempty"`
 	TCPFastOpen          *bool  `json:"tcpFastOpen,omitempty"`
 	TCPKeepAliveIdle     *int32 `json:"tcpKeepAliveIdle,omitempty"`
 	TCPKeepAliveInterval *int32 `json:"tcpKeepAliveInterval,omitempty"`

@@ -760,6 +760,8 @@ func debugList(values []string) string {
 	return strings.Join(values, ",")
 }
 
+const happAgent = "Happ/2.0 zakopW/1"
+
 func subscriptionNodes(cfg config.Config, sub config.Subscription) ([]importer.Node, string, error) {
 	body, err := fetchSubscription(cfg, sub, "zakop/1")
 	if err != nil {
@@ -776,58 +778,107 @@ func subscriptionNodes(cfg config.Config, sub config.Subscription) ([]importer.N
 		}
 	}
 	if len(placeholders) > 0 {
-		data, e := fetchSubscription(cfg, sub, "Happ/2.0")
-		var groups []importer.Node
-		var extra []importer.Node
-		confirmed := map[string]bool{}
-		if e == nil {
-			extra, _, e = xray.ParseSubscription(string(data))
-			for _, n := range extra {
-				if n.Outbound.Type == "balancer" {
-					groups = append(groups, n)
-				} else if importer.NumericServer(n.Outbound.Server) {
-					confirmed[n.Outbound.Label] = true
-				}
-			}
-		}
-		existing := map[string]bool{}
-		for _, o := range cfg.Outbounds {
-			if o.Subscription == sub.Name && o.Type == "balancer" {
-				existing[o.Label] = true
-			}
-		}
-		if e != nil {
-			warning = strings.TrimSpace(warning + " Happ/2.0: could not fetch or parse the subscription")
-		} else if len(groups) == 0 {
-			warning = strings.TrimSpace(warning + " Happ/2.0: no balancer JSON, numeric placeholders blocked")
-		}
-		for _, i := range placeholders {
-			index := -1
-			for j, g := range groups {
-				if g.Outbound.Label == nodes[i].Outbound.Label {
-					index = j
-					break
-				}
-			}
-			if index < 0 && len(placeholders) == 1 && len(groups) == 1 && !confirmed[nodes[i].Outbound.Label] {
-				index = 0
-			}
-			if index < 0 {
-				if e == nil {
-					nodes[i].Outbound.Subscription = sub.Name
-				}
-				if existing[nodes[i].Outbound.Label] {
-					return nil, "", fmt.Errorf("Happ/2.0 did not return the existing balancer, keeping previous subscription")
-				}
-				continue
-			}
-			groups[index].Outbound.Label = nodes[i].Outbound.Label
-			nodes[i] = groups[index]
-			groups = append(groups[:index], groups[index+1:]...)
-		}
-		nodes = append(nodes, groups...)
+		nodes, warning = mergeHapp(cfg, sub, nodes, placeholders, warning)
 	}
 	return nodes, xray.ImportReport(nodes, warning), nil
+}
+
+func mergeHapp(cfg config.Config, sub config.Subscription, nodes []importer.Node, placeholders []int, warning string) ([]importer.Node, string) {
+	data, err := fetchSubscription(cfg, sub, happAgent)
+	var extra, groups []importer.Node
+	var reason string
+	confirmed := map[string]bool{}
+	if err != nil {
+		// Transport errors can contain the subscription URL.
+		reason = "download failed"
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			reason += fmt.Sprintf(" (curl exit %d)", exit.ExitCode())
+		}
+	} else {
+		extra, reason, err = xray.ParseHapp(string(data))
+		if err != nil {
+			reason = err.Error()
+		}
+		for _, n := range extra {
+			if n.Outbound.Type == "balancer" {
+				groups = append(groups, n)
+			} else if importer.NumericServer(n.Outbound.Server) {
+				confirmed[n.Outbound.Label] = true
+			}
+		}
+		if reason == "" && len(groups) == 0 {
+			reason = "response contains no balancers"
+		}
+	}
+	existing := map[string]config.Outbound{}
+	for _, o := range cfg.Outbounds {
+		if o.Subscription == sub.Name && o.Type == "balancer" {
+			existing[o.Label] = o
+		}
+	}
+	if reason != "" {
+		warning = strings.TrimSpace(warning + " Happ/2.0: " + reason)
+	}
+	for _, i := range placeholders {
+		label := nodes[i].Outbound.Label
+		index := -1
+		for j, g := range groups {
+			if g.Outbound.Label == label {
+				index = j
+				break
+			}
+		}
+		if index < 0 && reason == "" && len(placeholders) == 1 && len(groups) == 1 && !confirmed[label] {
+			index = 0
+		}
+		if index < 0 {
+			if err == nil {
+				nodes[i].Outbound.Subscription = sub.Name
+			}
+			continue
+		}
+		groups[index].Outbound.Label = label
+		nodes[i] = groups[index]
+		groups = append(groups[:index], groups[index+1:]...)
+	}
+	nodes = append(nodes, groups...)
+	// A group may exist only in the structured response. Keep its saved
+	// profile too when that response is incomplete.
+	for i, n := range nodes {
+		old, ok := existing[n.Outbound.Label]
+		if !ok {
+			continue
+		}
+		var issue string
+		switch {
+		case n.Outbound.Type == "balancer":
+			if e := xray.ValidateProfile(n.Outbound); e != nil && xray.ValidateProfile(old) == nil {
+				issue = e.Error()
+			}
+		case importer.NumericServer(n.Outbound.Server):
+			issue = "no matching balancer label"
+			if confirmed[n.Outbound.Label] {
+				issue = "server returned a numeric placeholder"
+			}
+		default:
+			continue
+		}
+		delete(existing, old.Label)
+		if issue != "" {
+			nodes[i] = importer.Node{Outbound: old}
+			warning += fmt.Sprintf(" Happ/2.0: kept balancer %s (%s)", old.Tag, issue)
+		}
+	}
+	if reason != "" {
+		for _, old := range cfg.Outbounds {
+			if saved, ok := existing[old.Label]; ok && saved.Tag == old.Tag {
+				nodes = append(nodes, importer.Node{Outbound: old})
+				warning += fmt.Sprintf(" Happ/2.0: kept balancer %s", old.Tag)
+			}
+		}
+	}
+	return nodes, strings.TrimSpace(warning)
 }
 
 func fetchSubscription(cfg config.Config, sub config.Subscription, agent string) ([]byte, error) {
@@ -1254,6 +1305,9 @@ func fetchWithAgent(rawURL, proxy, agent string) ([]byte, error) {
 		"--max-filesize", strconv.Itoa(maxBody),
 		"--user-agent", agent,
 		"--output", outPath,
+	}
+	if agent == happAgent {
+		args = append(args, "--header", "Accept: application/json")
 	}
 	if proxy != "" {
 		args = append(args, "--noproxy", "", "--proxy", proxy)

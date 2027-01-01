@@ -481,7 +481,7 @@ func TestNativeBlockedFallback(t *testing.T) {
 }
 
 func TestNativeGRPCSocketOptions(t *testing.T) {
-	raw := `{"protocol":"vless","tag":"grpc","settings":{"address":"example.test","port":443,"id":"` + uuid + `"},"streamSettings":{"network":"grpc","grpcSettings":{"mode":false,"serviceName":"svc"},"sockopt":{"tcpFastOpen":true,"tcpNoDelay":true,"tcpKeepAliveIdle":45,"tcpKeepAliveInterval":12}}}`
+	raw := `{"protocol":"vless","tag":"grpc","settings":{"address":"example.test","port":443,"id":"` + uuid + `"},"streamSettings":{"network":"grpc","grpcSettings":{"mode":false,"serviceName":"svc"},"sockopt":{"tcpFastOpen":true,"tcpNoDelay":true,"tcpKeepAliveIdle":45,"tcpKeepAliveInterval":12,"tcpUserTimeout":15000}}}`
 	for _, mode := range []string{"true", "false"} {
 		nodes, _, err := ParseSubscription(strings.Replace(raw, `"mode":false`, `"mode":`+mode, 1))
 		if err != nil || len(nodes) != 1 || nodes[0].Outbound.Type != "xray" {
@@ -491,7 +491,7 @@ func TestNativeGRPCSocketOptions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, field := range []string{`"multiMode":` + mode, `"tcpKeepAliveIdle":45`, `"tcpKeepAliveInterval":12`, `"tcpFastOpen":true`} {
+		for _, field := range []string{`"multiMode":` + mode, `"tcpKeepAliveIdle":45`, `"tcpKeepAliveInterval":12`, `"tcpUserTimeout":15000`, `"tcpFastOpen":true`} {
 			if !strings.Contains(string(data), field) {
 				t.Fatal("lost", field)
 			}

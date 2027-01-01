@@ -403,7 +403,62 @@ func streamSettings(p *importer.Profile, allowDownload bool) (object, error) {
 	return stream, nil
 }
 
-// Accept only native FinalMask fragment fields. In particular, "interval"
+// Validate static TCP header sequences without rewriting their encodings.
+func validateTCPHeader(settings object) error {
+	if err := checkKeys("header-custom", settings, "clients servers errors"); err != nil {
+		return err
+	}
+	if len(settings) == 0 {
+		return fmt.Errorf("header-custom requires TCP sequences")
+	}
+	for side, raw := range settings {
+		sequences, ok := raw.([]any)
+		if !ok {
+			return fmt.Errorf("header-custom %s requires an array", side)
+		}
+		for _, seq := range sequences {
+			items, ok := seq.([]any)
+			if !ok {
+				return fmt.Errorf("invalid header-custom %s sequence", side)
+			}
+			for _, value := range items {
+				item, ok := value.(object)
+				if !ok {
+					return fmt.Errorf("invalid header-custom TCP item")
+				}
+				if err := checkKeys("header-custom", item, "type delay packet"); err != nil {
+					return err
+				}
+				if delay, set := item["delay"]; set {
+					if lo, _, ok := rangeBounds(delay); !ok || lo < 0 {
+						return fmt.Errorf("invalid header-custom delay")
+					}
+				}
+				packet, ok := item["packet"].(string)
+				switch item["type"] {
+				case "hex":
+					_, err := hex.DecodeString(packet)
+					ok = ok && err == nil
+				case "base64":
+					_, err := base64.StdEncoding.DecodeString(packet)
+					ok = ok && err == nil
+				case "str":
+				case "array", nil:
+					var bytes []byte
+					ok = item["packet"] != nil && json.Unmarshal([]byte(compact(item["packet"])), &bytes) == nil
+				default:
+					return fmt.Errorf("unsupported header-custom packet type")
+				}
+				if !ok {
+					return fmt.Errorf("invalid header-custom packet")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Accept only native FinalMask fields. In particular, "interval"
 // belongs to freedom.fragment and must not silently become zero delay.
 func finalMask(raw string) (object, error) {
 	var fm struct {
@@ -413,11 +468,21 @@ func finalMask(raw string) (object, error) {
 		} `json:"tcp"`
 	}
 	if decodeJSON(raw, &fm) != nil || len(fm.TCP) == 0 {
-		return nil, fmt.Errorf("invalid or unsupported fm (expected TCP fragment)")
+		return nil, fmt.Errorf("invalid or unsupported fm (expected TCP masks)")
 	}
 	for _, mask := range fm.TCP {
-		if mask.Type != "fragment" || (mask.Settings["length"] == nil && mask.Settings["lengths"] == nil) {
-			return nil, fmt.Errorf("fm requires TCP fragment with length or lengths")
+		switch mask.Type {
+		case "header-custom":
+			if err := validateTCPHeader(mask.Settings); err != nil {
+				return nil, err
+			}
+			continue
+		case "fragment":
+			if mask.Settings["length"] == nil && mask.Settings["lengths"] == nil {
+				return nil, fmt.Errorf("TCP fragment requires length or lengths")
+			}
+		default:
+			return nil, fmt.Errorf("unsupported FinalMask TCP type")
 		}
 		if err := checkKeys("FinalMask fragment", mask.Settings, "packets length lengths delay delays maxSplit"); err != nil {
 			return nil, err

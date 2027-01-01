@@ -62,10 +62,24 @@ func joinIgnored(existing, extra string) string {
 }
 
 func ParseSubscription(data string) ([]importer.Node, string, error) {
-	text := importer.SubscriptionText(data)
+	text := strings.TrimSpace(importer.SubscriptionText(data))
 	if !strings.HasPrefix(text, "[") && !strings.HasPrefix(text, "{") {
 		return importer.ParseWith(text, editableLink)
 	}
+	return parseProfiles(text, false)
+}
+
+// ParseHapp reads a supplementary response. A separator or a broken
+// unrelated profile must not discard valid groups from the same feed.
+func ParseHapp(data string) ([]importer.Node, string, error) {
+	text := strings.TrimSpace(importer.SubscriptionText(data))
+	if !strings.HasPrefix(text, "[") && !strings.HasPrefix(text, "{") {
+		return nil, "", fmt.Errorf("expected Xray JSON, received a non-JSON response")
+	}
+	return parseProfiles(text, true)
+}
+
+func parseProfiles(text string, supplemental bool) ([]importer.Node, string, error) {
 	var docs []map[string]json.RawMessage
 	if strings.HasPrefix(text, "{") {
 		text = "[" + text + "]"
@@ -74,23 +88,32 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 		return nil, "", fmt.Errorf("invalid Xray subscription JSON")
 	}
 	var nodes []importer.Node
-	var groupBytes int
+	var groupBytes, skipped int
 	for i, doc := range docs {
 		var label string
 		json.Unmarshal(doc["remarks"], &label)
 		if label == "" {
 			json.Unmarshal(doc["name"], &label)
 		}
+		label = strings.TrimSpace(label)
 		var outs []json.RawMessage
 		if doc["protocol"] != nil {
 			delete(doc, "remarks")
 			delete(doc, "name")
 			outs = []json.RawMessage{json.RawMessage(compact(doc))}
 		} else if json.Unmarshal(doc["outbounds"], &outs) != nil || len(outs) == 0 {
+			if supplemental {
+				skipped++
+				continue
+			}
 			return nil, "", fmt.Errorf("profile #%d: missing Xray outbounds", i+1)
 		}
 		var routing struct{ Balancers []json.RawMessage }
 		if raw := doc["routing"]; raw != nil && json.Unmarshal(raw, &routing) != nil {
+			if supplemental {
+				skipped++
+				continue
+			}
 			return nil, "", fmt.Errorf("profile #%d: invalid routing.balancers", i+1)
 		}
 		var ignored []string
@@ -168,6 +191,10 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 		for _, raw := range outs {
 			var id struct{ Tag, Protocol string }
 			if json.Unmarshal(raw, &id) != nil || id.Protocol == "" {
+				if supplemental {
+					skipped++
+					continue
+				}
 				return nil, "", fmt.Errorf("profile #%d: invalid outbound", i+1)
 			}
 			switch strings.ToLower(id.Protocol) {
@@ -193,6 +220,9 @@ func ParseSubscription(data string) ([]importer.Node, string, error) {
 	}
 	if len(nodes) == 0 {
 		return nil, "", fmt.Errorf("no Xray proxy profiles found")
+	}
+	if skipped > 0 {
+		return nodes, fmt.Sprintf("skipped %d malformed entries", skipped), nil
 	}
 	return nodes, "", nil
 }

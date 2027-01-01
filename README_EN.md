@@ -36,7 +36,9 @@ stays installed. Use **Outbounds → Update all** and reimport affected manual
 links to recover previously skipped settings. See [migration tests](docs/XRAY_VALIDATION.md).
 
 When a subscription contains numeric placeholders such as `120:443`, zakop
-requests the same URL with `User-Agent: Happ/2.0` over the same route.
+requests JSON from the same URL with `User-Agent: Happ/2.0 zakopW/1` over the same route.
+If a previously matched balancer is unavailable, zakop keeps its saved
+profile and tag, reports a warning and updates the other nodes.
 Each Xray balancer appears as a single outbound. Expand the server count
 to see the addresses and fallback. Unsupported entries stay editable.
 

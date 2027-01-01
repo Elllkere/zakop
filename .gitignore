@@ -27,3 +27,6 @@ coverage.*
 .vscode/
 .idea/
 .DS_Store
+
+# Local subscription samples
+/.private/

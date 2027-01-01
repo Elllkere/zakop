@@ -195,7 +195,10 @@ JSON содержит секреты. Команда создаёт новый �
   `downloadSettings`, `sockopt` и ссылки на файлы сертификатов для этого
   канала не поддерживаются.
 - В `fm` принимается TCP fragment с `packets`, `length`, `delay`, `lengths`,
-  `delays` и `maxSplit`. Для Hysteria2 поддержаны объект
+  `delays` и `maxSplit`. TCP `header-custom` поддерживает статические
+  последовательности `clients`, `servers`, `errors` с полями `type`, `packet`
+  и `delay`. Доступны `hex`, `str`, `base64` и `array`.
+  Для Hysteria2 поддержаны объект
   `quicParams` и одна UDP-маска Salamander с паролем, вместе и по отдельности.
   Явные значения в `quicParams` имеют приоритет над `upmbps` и `downmbps`. Параметр
   `interval` из freedom.fragment не преобразуется в `delay`.
